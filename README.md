@@ -1,3 +1,12 @@
+---
+title: AnchorIQ API
+emoji: ⚓
+colorFrom: green
+colorTo: gray
+sdk: docker
+app_port: 7860
+---
+
 # ⚓ AnchorIQ
 
 **AnchorIQ** is an autonomous business intelligence and data analytics platform. It automatically ingests business data (CSV, Excel, JSON), validates and cleans it, performs exploratory data analysis (generating high-resolution charts), benchmarks multiple machine learning algorithms, tunes classification decision thresholds, and generates an executive AI business insights report alongside an exportable executive PDF report.
@@ -120,10 +129,22 @@ Run the SQL in [database/schema.sql](database/schema.sql) in the Supabase SQL Ed
 
 ### Start the FastAPI Backend
 ```bash
-uvicorn app.main:app --reload --port 8000
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 ```
+> **Important for Production (Docker / Hugging Face Spaces):** Always run a **single worker (`--workers 1`)** so in-process background jobs (`POST /analyze/async` + `GET /jobs/{job_id}`) and the global concurrency semaphore share memory safely without multiplying RAM usage.
+
 - API Base URL: `http://localhost:8000`
 - Interactive Swagger UI: `http://localhost:8000/docs`
+
+### Deploy Backend on Hugging Face Spaces (Docker) + UI on Streamlit Community Cloud
+1. **Supabase**: Run [database/schema.sql](database/schema.sql) in the Supabase SQL Editor (creates `runs`, `charts`, `insights`, `chat_messages`, `predictions`, and `jobs`).
+2. **Hugging Face Space (Backend)**:
+   - Create a new Space selecting **Docker** SDK (`cpu-basic`, 16 GB RAM free).
+   - Push this repository (includes [Dockerfile](Dockerfile), [.dockerignore](.dockerignore), and the YAML header above with `app_port: 7860`).
+   - Add **Space Secrets / Variables**: `SUPABASE_DB_URL`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`, `GROQ_API_KEY`, `MAX_UPLOAD_SIZE_MB=20`, `CORS_ORIGINS=https://<your-app>.streamlit.app`.
+3. **Streamlit Community Cloud (Frontend)**:
+   - Deploy from the same GitHub repository with main file `streamlit_app.py`.
+   - Add **App Secrets**: `API_URL="https://<your-hf-username>-<your-space-name>.hf.space"`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `ANALYZE_TIMEOUT="900"`.
 
 ### Start the Streamlit UI
 In a separate terminal window (with `.venv` activated):
@@ -138,8 +159,11 @@ streamlit run streamlit_app.py
 
 | Method | Endpoint | Description | Status Codes |
 |---|---|---|---|
+| `GET` | `/` | Root health probe for Docker / Hugging Face Spaces | `200` |
 | `GET` | `/health` | Healthcheck and API version | `200` |
-| `POST` | `/analyze` | Upload file (`csv`, `xlsx`, `xls`, `json`) and execute full BI pipeline | `200`, `400` (bad format/empty), `413` (too large), `500` |
+| `POST` | `/analyze` | Upload file (`csv`, `xlsx`, `xls`, `json`) and execute full BI pipeline synchronously | `200`, `400`, `413`, `422`, `500` |
+| `POST` | `/analyze/async` | Validate upload and start background analysis job (avoids 60s gateway timeouts) | `202`, `400`, `413`, `422` |
+| `GET` | `/jobs/{job_id}` | Poll background analysis job status, current stage, and `run_id` | `200`, `404` |
 | `POST` | `/generate_report` | Run pipeline and stream downloadable PDF report | `200` (PDF binary), `400`, `413`, `500` |
 | `POST` | `/predict` | Run manual single-row prediction against a session model | `200`, `404` (model not found), `500` |
 | `POST` | `/ab_test` | Run statistical two-sample t-test between group A and B | `200`, `400`, `500` |

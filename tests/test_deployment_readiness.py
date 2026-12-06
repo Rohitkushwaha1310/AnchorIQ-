@@ -31,6 +31,7 @@ def test_auth_token_required_on_all_endpoints(auth_client):
         ("POST", "/predict/999999"),
         ("POST", "/ab_test"),
         ("POST", "/chat/999999"),
+        ("GET", "/jobs/nonexistent-job"),
     ]
     for method, path in endpoints:
         if method == "GET":
@@ -127,7 +128,11 @@ def test_no_local_disk_write_during_analyze(small_normal_df):
 
 
 def test_public_health_endpoint(auth_client):
-    """Verify GET /health is public and returns health flags without leaking secrets."""
+    """Verify GET / and GET /health are public and return health flags without leaking secrets."""
+    root_resp = auth_client.get("/")
+    assert root_resp.status_code == 200
+    assert root_resp.json()["status"] == "healthy"
+
     resp = auth_client.get("/health")
     assert resp.status_code == 200
     data = resp.json()
@@ -140,4 +145,63 @@ def test_public_health_endpoint(auth_client):
     assert "postgres" not in text
     assert "key" not in text
     assert "secret" not in text
+
+
+def test_async_job_polling_ownership_and_restart_recovery(small_normal_df):
+    """Verify POST /analyze/async, GET /jobs/{job_id} polling, user isolation (404), and restart recovery."""
+    import time
+    from database.db import create_job_record, fail_interrupted_jobs, get_job_record
+
+    user_a = "44444444-4444-4444-4444-444444444444"
+    user_b = "55555555-5555-5555-5555-555555555555"
+    client = TestClient(app)
+
+    app.dependency_overrides[get_current_user] = lambda: user_a
+    csv_bytes = df_to_csv_bytes(small_normal_df)
+
+    start_resp = client.post(
+        "/analyze/async",
+        files={"file": ("async_test.csv", csv_bytes, "text/csv")},
+        data={"analysis_type": "churn"},
+    )
+    assert start_resp.status_code == 202, start_resp.text
+    start_data = start_resp.json()
+    job_id = start_data["job_id"]
+    assert start_data["status"] == "queued"
+
+    app.dependency_overrides[get_current_user] = lambda: user_b
+    other_resp = client.get(f"/jobs/{job_id}")
+    assert other_resp.status_code == 404
+
+    app.dependency_overrides[get_current_user] = lambda: user_a
+    final_job = None
+    deadline = time.monotonic() + 120.0
+    while time.monotonic() < deadline:
+        poll_resp = client.get(f"/jobs/{job_id}")
+        assert poll_resp.status_code == 200
+        final_job = poll_resp.json()
+        if final_job["status"] in ("done", "failed"):
+            break
+        time.sleep(0.5)
+
+    assert final_job is not None
+    assert final_job["status"] == "done", final_job
+    assert final_job["run_id"] is not None
+
+    run_resp = client.get(f"/runs/{final_job['run_id']}")
+    assert run_resp.status_code == 200
+    run_data = run_resp.json()
+    assert len(run_data.get("charts", [])) >= 5
+    assert run_data.get("model_card", {}).get("model_results", {}).get("best_model") is not None
+
+    stale_id = "stale-restart-job-test"
+    create_job_record(stale_id, user_id=user_a, stage="modeling")
+    recovered = fail_interrupted_jobs()
+    assert recovered >= 1
+    stale_job = get_job_record(stale_id, user_id=user_a)
+    assert stale_job["status"] == "failed"
+    assert "restarted" in stale_job["error"].lower()
+
+    client.delete(f"/runs/{final_job['run_id']}")
+    app.dependency_overrides.clear()
 

@@ -11,9 +11,10 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import pandas as pd
 from dotenv import load_dotenv
@@ -90,13 +91,17 @@ from services.predictor import (
 from services.relevance import check_business_relevance
 from database.db import (
     build_fact_card,
+    create_job_record,
     delete_run_record,
+    fail_interrupted_jobs,
     get_database_status,
+    get_job_record,
     get_run,
     get_runs,
     initialize_database,
     save_prediction_record,
     save_run_record,
+    update_job_record,
 )
 
 app = FastAPI(
@@ -119,6 +124,12 @@ app.add_middleware(
 )
 
 initialize_database()
+try:
+    fail_interrupted_jobs()
+except Exception:
+    pass
+
+_ANALYSIS_SEMAPHORE = threading.Semaphore(1)
 
 
 _AUTH_TOKEN_CACHE: Dict[str, tuple[str, float]] = {}
@@ -219,10 +230,9 @@ def _get_max_upload_size_bytes() -> int:
     return int(mb * 1024 * 1024)
 
 
-def _validate_uploaded_file(file: UploadFile, content: bytes) -> None:
+def _validate_filename_and_size(filename: str, content: bytes) -> None:
     """Validate file extension (HTTP 400) and max file size (HTTP 413)."""
-    filename = file.filename or ""
-    _, ext = os.path.splitext(filename.lower())
+    _, ext = os.path.splitext((filename or "").lower())
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
@@ -239,19 +249,24 @@ def _validate_uploaded_file(file: UploadFile, content: bytes) -> None:
         )
 
 
-def _parse_uploaded_file(file: UploadFile, content: bytes) -> pd.DataFrame:
+def _validate_uploaded_file(file: UploadFile, content: bytes) -> None:
+    """Validate file extension (HTTP 400) and max file size (HTTP 413)."""
+    _validate_filename_and_size(file.filename or "", content)
+
+
+def _parse_uploaded_bytes(filename: str, content: bytes) -> pd.DataFrame:
     """Parse uploaded file bytes into a DataFrame after validating extension and size."""
-    _validate_uploaded_file(file, content)
+    _validate_filename_and_size(filename, content)
     if not content or len(content.strip()) == 0:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
-    filename = (file.filename or "").lower()
+    lower_name = (filename or "").lower()
     try:
-        if filename.endswith(".csv"):
+        if lower_name.endswith(".csv"):
             return pd.read_csv(io.BytesIO(content))
-        elif filename.endswith(".xlsx") or filename.endswith(".xls"):
+        elif lower_name.endswith(".xlsx") or lower_name.endswith(".xls"):
             return pd.read_excel(io.BytesIO(content))
-        elif filename.endswith(".json"):
+        elif lower_name.endswith(".json"):
             return pd.read_json(io.BytesIO(content))
         else:
             raise HTTPException(status_code=400, detail="Unsupported file format.")
@@ -259,6 +274,11 @@ def _parse_uploaded_file(file: UploadFile, content: bytes) -> pd.DataFrame:
         raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to parse file: {str(e)}")
+
+
+def _parse_uploaded_file(file: UploadFile, content: bytes) -> pd.DataFrame:
+    """Parse uploaded file bytes into a DataFrame after validating extension and size."""
+    return _parse_uploaded_bytes(file.filename or "", content)
 
 
 def _build_fact_card(title: str, df: pd.DataFrame, target: Optional[str] = None) -> dict:
@@ -314,6 +334,18 @@ def _upload_chart_with_retry(image_bytes: bytes, session_id: str, title: str, ma
 
 
 
+@app.get("/")
+def root():
+    """Public root endpoint for cloud health probes (e.g., Hugging Face Spaces)."""
+    return {
+        "service": "AnchorIQ API",
+        "status": "healthy",
+        "version": "2.0",
+        "health": "/health",
+        "docs": "/docs",
+    }
+
+
 @app.get("/health")
 def health():
     """Public health endpoint returning system status and service reachability."""
@@ -329,6 +361,319 @@ def health():
 
 
 
+def _prepare_uploaded_dataframe(
+    filename: str,
+    content: bytes,
+    analysis_type: str,
+    target_column: Optional[str],
+):
+    """Validate, parse, inspect, and enforce business relevance on an uploaded file."""
+    df = _parse_uploaded_bytes(filename, content)
+    if df.empty:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    target_col_arg = target_column.strip() if target_column and target_column.strip() else None
+    t_stage = time.perf_counter()
+    inspection = inspect_dataset(df, analysis_type=analysis_type, target_column=target_col_arg)
+    relevance = check_business_relevance(df)
+    notice = None
+    if relevance["verdict"] == "not_business":
+        cols_found_str = ", ".join(relevance.get("columns_found") or list(df.columns)[:8])
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "We couldn't find business-related information in this dataset "
+                "(for example sales, customers, revenue or dates). AnchorIQ is built for business data. "
+                "Try a file with columns like customer, order, price or date. "
+                f"Detected columns: {cols_found_str}"
+            ),
+        )
+    elif relevance["verdict"] == "borderline":
+        notice = (
+            "Dataset has limited business indicators. Analysis will proceed, "
+            "but recommendations and models may be less specific."
+        )
+    _log_stage("inspection", time.perf_counter() - t_stage)
+    gc.collect()
+    return df, inspection, notice
+
+
+def _run_analysis_pipeline(
+    df: pd.DataFrame,
+    filename: str,
+    analysis_type: str,
+    user_id: str,
+    inspection: Dict[str, Any],
+    notice: Optional[str] = None,
+    on_stage: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """Execute the full in-memory AnchorIQ analysis pipeline and persist the run."""
+    session_id = uuid.uuid4().hex[:8]
+    detected_target = inspection.get("target_column")
+
+    def _notify(stage: str) -> None:
+        if on_stage:
+            try:
+                on_stage(stage)
+            except Exception:
+                pass
+
+    _notify("cleaning")
+    t_stage = time.perf_counter()
+    cleaned_df, cleaning_report = auto_clean(df.copy())
+    _log_stage("cleaning", time.perf_counter() - t_stage)
+    gc.collect()
+
+    _notify("modeling")
+    t_stage = time.perf_counter()
+    model_results = {}
+    warnings_list = []
+
+    if detected_target and detected_target in cleaned_df.columns:
+        try:
+            model_results = auto_model(
+                cleaned_df,
+                target=detected_target,
+                analysis_type=analysis_type,
+                session_id=session_id,
+                save_dir=None,
+            )
+        except Exception as e:
+            model_results = {"error": str(e)}
+            warnings_list.append(f"Modeling error: {e}")
+    else:
+        model_results = {"error": "No valid target column identified for predictive modeling."}
+        warnings_list.append("No valid target column identified for predictive modeling.")
+
+    if isinstance(model_results.get("model_card", {}).get("warnings"), list):
+        for w in model_results["model_card"]["warnings"]:
+            if w not in warnings_list:
+                warnings_list.append(w)
+    _log_stage("model", time.perf_counter() - t_stage)
+    gc.collect()
+
+    _notify("explaining")
+    t_stage = time.perf_counter()
+    shap_card = None
+    shap_chart_bytes = None
+    shap_res = {"applicable": False, "reason": "No model trained."}
+
+    if model_results.get("best_model") and model_results.get("best_model") != "Baseline":
+        try:
+            raw_pipe = (model_results.get("bundle") or {}).get("raw_pipeline")
+            feature_cols = [c for c in cleaned_df.columns if c != detected_target]
+            if raw_pipe is not None:
+                shap_res = explain_winning_model(
+                    pipeline=raw_pipe,
+                    X=cleaned_df[feature_cols],
+                    session_id=session_id,
+                )
+                if shap_res.get("applicable"):
+                    shap_chart_bytes = shap_res.get("chart_bytes")
+                    shap_card = shap_res.get("fact_card")
+                elif shap_res.get("reason"):
+                    warnings_list.append(f"SHAP explanation: {shap_res['reason']}")
+        except Exception as se:
+            shap_res = {"applicable": False, "reason": str(se)}
+            warnings_list.append(f"SHAP explanation error: {str(se)}")
+    _log_stage("shap", time.perf_counter() - t_stage)
+    gc.collect()
+
+    _notify("charts")
+    t_stage = time.perf_counter()
+    raw_charts = auto_eda(
+        cleaned_df,
+        target=detected_target,
+        analysis_type=analysis_type,
+        save_dir=None,
+    )
+    _log_stage("eda", time.perf_counter() - t_stage)
+    gc.collect()
+
+    t_stage = time.perf_counter()
+    chart_records = []
+    chart_urls = []
+
+    for item in raw_charts:
+        title = item.get("title", "EDA Chart")
+        b = item.get("bytes")
+        if b:
+            uploaded = _upload_chart_with_retry(b, session_id, title)
+            sec_url = uploaded.get("secure_url")
+            chart_ref = sec_url or f"charts/{session_id}/{title.replace(' ', '_').lower()}.png"
+            chart_urls.append(chart_ref)
+            if not sec_url and not (os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST")):
+                reason = uploaded.get("error", "Failed to upload after 3 retries")
+                warning_msg = f"{title}: {reason}"
+                warnings_list.append(warning_msg)
+                logger.warning(f"Chart upload failed for '{title}': {reason}")
+            chart_records.append({
+                "title": title,
+                "cloudinary_url": sec_url,
+                "cloudinary_public_id": uploaded.get("public_id"),
+                "fact_card": _build_fact_card(title, cleaned_df, target=detected_target),
+            })
+        else:
+            warning_msg = f"{title}: Chart image generation returned empty bytes"
+            warnings_list.append(warning_msg)
+            logger.warning(warning_msg)
+
+    if shap_chart_bytes:
+        uploaded_shap = _upload_chart_with_retry(shap_chart_bytes, session_id, "SHAP Global Drivers")
+        shap_sec_url = uploaded_shap.get("secure_url")
+        shap_ref = shap_sec_url or f"charts/{session_id}/shap_global_drivers.png"
+        chart_urls.append(shap_ref)
+        if not shap_sec_url and not (os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST")):
+            reason = uploaded_shap.get("error", "Failed to upload after 3 retries")
+            warning_msg = f"SHAP Global Drivers: {reason}"
+            warnings_list.append(warning_msg)
+            logger.warning(f"SHAP chart upload failed: {reason}")
+        chart_records.append({
+            "title": "SHAP Global Drivers",
+            "cloudinary_url": shap_sec_url,
+            "cloudinary_public_id": uploaded_shap.get("public_id"),
+            "fact_card": shap_card or {"title": "SHAP Global Drivers", "numbers": [], "finding": "SHAP feature impact analysis."},
+        })
+    elif model_results.get("feature_importance"):
+        fi = model_results["feature_importance"]
+        top_drivers = list(fi.keys())[:10]
+        top_card = build_fact_card(
+            "Top Predictive Drivers",
+            numbers=[f"Top: {top_drivers[0]}" if top_drivers else "N/A", f"Total: {len(top_drivers)}"],
+            finding=f"Primary model drivers: {', '.join(top_drivers[:3])}. (SHAP: {shap_res.get('reason', 'calculation failed')}).",
+        )
+        chart_records.append({
+            "title": "Top Predictive Drivers",
+            "cloudinary_url": None,
+            "cloudinary_public_id": None,
+            "fact_card": top_card,
+        })
+    _log_stage("chart uploads", time.perf_counter() - t_stage)
+    gc.collect()
+
+    _notify("insights")
+    t_stage = time.perf_counter()
+    insights = generate_insights(
+        inspection=inspection,
+        model_results=model_results,
+        target=detected_target,
+        analysis_type=analysis_type,
+        feature_importance=model_results.get("feature_importance"),
+    )
+    _log_stage("insights", time.perf_counter() - t_stage)
+    gc.collect()
+
+    _notify("saving")
+    t_stage = time.perf_counter()
+    bundle_bytes = model_results.get("bundle_bytes")
+    model_asset = {"uploaded": False}
+    if bundle_bytes:
+        model_asset = upload_private_file(bundle_bytes, session_id, f"model_{session_id}.pkl")
+
+    csv_buf = io.BytesIO()
+    cleaned_df.to_csv(csv_buf, index=False)
+    csv_bytes = csv_buf.getvalue()
+    dataset_asset = upload_private_file(csv_bytes, session_id, f"dataset_{session_id}.csv")
+    _log_stage("asset uploads", time.perf_counter() - t_stage)
+    gc.collect()
+
+    clean_model_results = (
+        {k: v for k, v in model_results.items() if k not in ("bundle", "bundle_bytes")}
+        if isinstance(model_results, dict)
+        else model_results
+    )
+
+    model_card = {
+        "session_id": session_id,
+        "schema": model_results.get("schema") or {str(col): str(dtype) for col, dtype in cleaned_df.dtypes.items()},
+        "model_asset": model_asset,
+        "analysis_snapshot": make_analysis_snapshot(model_results, inspection, cleaning_report),
+        "dataset_asset": dataset_asset,
+        "warnings": warnings_list,
+        "inspection": inspection,
+        "cleaning": cleaning_report,
+        "model_results": clean_model_results,
+        "cv_scores": model_results.get("model_card", {}).get("cv_scores", {}) if isinstance(model_results, dict) else {},
+        "chart_paths": chart_urls,
+        "chart_urls": chart_urls,
+        "insights": insights,
+        "notice": notice,
+        "status": "Analysis completed successfully!",
+        "dataset_summary": {
+            "rows": int(inspection.get("rows", len(cleaned_df))),
+            "target": detected_target or "not stored",
+            "best_model": model_results.get("best_model", "not stored") if isinstance(model_results, dict) else "not stored",
+            "score": (
+                model_results.get("auc", model_results.get("r2", model_results.get("accuracy", "not stored")))
+                if isinstance(model_results, dict)
+                else "not stored"
+            ),
+        },
+    }
+
+    t_stage = time.perf_counter()
+    run_id = save_run_record(
+        user_id=user_id,
+        filename=filename or "dataset.csv",
+        target=detected_target,
+        problem_type=model_results.get("problem_type") if isinstance(model_results, dict) else None,
+        model_card=model_card,
+        charts=chart_records,
+        insights=[{"text": insights, "source": "llm" if os.getenv("GROQ_API_KEY", "").strip() else "rules"}],
+        chat_messages=[{"role": "assistant", "content": insights}],
+    )
+    _log_stage("saving", time.perf_counter() - t_stage)
+
+    del df, cleaned_df, raw_charts, model_results
+    gc.collect()
+
+    resp_payload = {
+        "session_id": session_id,
+        "run_id": run_id,
+        "filename": filename,
+        "analysis_type": analysis_type,
+        "inspection": inspection,
+        "cleaning": cleaning_report,
+        "chart_paths": chart_urls,
+        "chart_urls": chart_urls,
+        "model_results": clean_model_results,
+        "insights": insights,
+        "warnings": warnings_list,
+        "status": "Analysis completed successfully!",
+    }
+    if notice:
+        resp_payload["notice"] = notice
+    return resp_payload
+
+
+def _execute_analysis_job(
+    job_id: str,
+    df: pd.DataFrame,
+    filename: str,
+    analysis_type: str,
+    user_id: str,
+    inspection: Dict[str, Any],
+    notice: Optional[str],
+) -> None:
+    """Background worker that runs one analysis job at a time using a global semaphore."""
+    with _ANALYSIS_SEMAPHORE:
+        try:
+            update_job_record(job_id, status="running", stage="reading")
+            result = _run_analysis_pipeline(
+                df=df,
+                filename=filename,
+                analysis_type=analysis_type,
+                user_id=user_id,
+                inspection=inspection,
+                notice=notice,
+                on_stage=lambda s: update_job_record(job_id, status="running", stage=s),
+            )
+            update_job_record(job_id, status="done", stage="done", run_id=result["run_id"])
+        except Exception as exc:
+            logger.exception("Background analysis job %s failed", job_id)
+            update_job_record(job_id, status="failed", stage="failed", error=f"Analysis failed: {str(exc)}")
+
+
 @app.post("/analyze")
 async def analyze(
     request: Request,
@@ -337,268 +682,64 @@ async def analyze(
     target_column: Optional[str] = Form(None),
     user_id: str = Depends(get_current_user),
 ):
-    """Run full automated analysis pipeline completely in memory without local disk storage."""
+    """Run full automated analysis pipeline synchronously and return complete results."""
     try:
         content = await file.read()
-        df = _parse_uploaded_file(file, content)
-        if df.empty:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-
-        session_id = uuid.uuid4().hex[:8]
-        target_col_arg = target_column.strip() if target_column and target_column.strip() else None
-
-        t_stage = time.perf_counter()
-        inspection = inspect_dataset(df, analysis_type=analysis_type, target_column=target_col_arg)
-        detected_target = inspection.get("target_column")
-
-        relevance = check_business_relevance(df)
-        notice = None
-        if relevance["verdict"] == "not_business":
-            cols_found_str = ", ".join(relevance.get("columns_found") or list(df.columns)[:8])
-            await file.close()
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    "We couldn't find business-related information in this dataset "
-                    "(for example sales, customers, revenue or dates). AnchorIQ is built for business data. "
-                    "Try a file with columns like customer, order, price or date. "
-                    f"Detected columns: {cols_found_str}"
-                ),
-            )
-        elif relevance["verdict"] == "borderline":
-            notice = (
-                "Dataset has limited business indicators. Analysis will proceed, "
-                "but recommendations and models may be less specific."
-            )
-        _log_stage("inspection", time.perf_counter() - t_stage)
-        gc.collect()
-
-        t_stage = time.perf_counter()
-        cleaned_df, cleaning_report = auto_clean(df.copy())
-        _log_stage("cleaning", time.perf_counter() - t_stage)
-        gc.collect()
-
-        t_stage = time.perf_counter()
-        model_results = {}
-        warnings_list = []
-
-        if detected_target and detected_target in cleaned_df.columns:
-            try:
-                model_results = auto_model(
-                    cleaned_df,
-                    target=detected_target,
-                    analysis_type=analysis_type,
-                    session_id=session_id,
-                    save_dir=None,
-                )
-            except Exception as e:
-                model_results = {"error": str(e)}
-                warnings_list.append(f"Modeling error: {e}")
-        else:
-            model_results = {"error": "No valid target column identified for predictive modeling."}
-            warnings_list.append("No valid target column identified for predictive modeling.")
-
-        if isinstance(model_results.get("model_card", {}).get("warnings"), list):
-            for w in model_results["model_card"]["warnings"]:
-                if w not in warnings_list:
-                    warnings_list.append(w)
-        _log_stage("model", time.perf_counter() - t_stage)
-        gc.collect()
-
-        t_stage = time.perf_counter()
-        shap_card = None
-        shap_chart_bytes = None
-        shap_res = {"applicable": False, "reason": "No model trained."}
-
-        if model_results.get("best_model") and model_results.get("best_model") != "Baseline":
-            try:
-                raw_pipe = (model_results.get("bundle") or {}).get("raw_pipeline")
-                feature_cols = [c for c in cleaned_df.columns if c != detected_target]
-                if raw_pipe is not None:
-                    shap_res = explain_winning_model(
-                        pipeline=raw_pipe,
-                        X=cleaned_df[feature_cols],
-                        session_id=session_id,
-                    )
-                    if shap_res.get("applicable"):
-                        shap_chart_bytes = shap_res.get("chart_bytes")
-                        shap_card = shap_res.get("fact_card")
-                    elif shap_res.get("reason"):
-                        warnings_list.append(f"SHAP explanation: {shap_res['reason']}")
-            except Exception as se:
-                shap_res = {"applicable": False, "reason": str(se)}
-                warnings_list.append(f"SHAP explanation error: {str(se)}")
-        _log_stage("shap", time.perf_counter() - t_stage)
-        gc.collect()
-
-        t_stage = time.perf_counter()
-        raw_charts = auto_eda(
-            cleaned_df,
-            target=detected_target,
+        filename = file.filename or "dataset.csv"
+        await file.close()
+        df, inspection, notice = _prepare_uploaded_dataframe(filename, content, analysis_type, target_column)
+        return _run_analysis_pipeline(
+            df=df,
+            filename=filename,
             analysis_type=analysis_type,
-            save_dir=None,
-        )
-        _log_stage("eda", time.perf_counter() - t_stage)
-        gc.collect()
-
-        t_stage = time.perf_counter()
-        chart_records = []
-        chart_urls = []
-
-        for item in raw_charts:
-            title = item.get("title", "EDA Chart")
-            b = item.get("bytes")
-            if b:
-                uploaded = _upload_chart_with_retry(b, session_id, title)
-                sec_url = uploaded.get("secure_url")
-                chart_ref = sec_url or f"charts/{session_id}/{title.replace(' ', '_').lower()}.png"
-                chart_urls.append(chart_ref)
-                if not sec_url and not (os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST")):
-                    reason = uploaded.get("error", "Failed to upload after 3 retries")
-                    warning_msg = f"{title}: {reason}"
-                    warnings_list.append(warning_msg)
-                    logger.warning(f"Chart upload failed for '{title}': {reason}")
-                chart_records.append({
-                    "title": title,
-                    "cloudinary_url": sec_url,
-                    "cloudinary_public_id": uploaded.get("public_id"),
-                    "fact_card": _build_fact_card(title, cleaned_df, target=detected_target),
-                })
-            else:
-                warning_msg = f"{title}: Chart image generation returned empty bytes"
-                warnings_list.append(warning_msg)
-                logger.warning(warning_msg)
-
-        if shap_chart_bytes:
-            uploaded_shap = _upload_chart_with_retry(shap_chart_bytes, session_id, "SHAP Global Drivers")
-            shap_sec_url = uploaded_shap.get("secure_url")
-            shap_ref = shap_sec_url or f"charts/{session_id}/shap_global_drivers.png"
-            chart_urls.append(shap_ref)
-            if not shap_sec_url and not (os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST")):
-                reason = uploaded_shap.get("error", "Failed to upload after 3 retries")
-                warning_msg = f"SHAP Global Drivers: {reason}"
-                warnings_list.append(warning_msg)
-                logger.warning(f"SHAP chart upload failed: {reason}")
-            chart_records.append({
-                "title": "SHAP Global Drivers",
-                "cloudinary_url": shap_sec_url,
-                "cloudinary_public_id": uploaded_shap.get("public_id"),
-                "fact_card": shap_card or {"title": "SHAP Global Drivers", "numbers": [], "finding": "SHAP feature impact analysis."},
-            })
-        elif model_results.get("feature_importance"):
-            fi = model_results["feature_importance"]
-            top_drivers = list(fi.keys())[:10]
-            top_card = build_fact_card(
-                "Top Predictive Drivers",
-                numbers=[f"Top: {top_drivers[0]}" if top_drivers else "N/A", f"Total: {len(top_drivers)}"],
-                finding=f"Primary model drivers: {', '.join(top_drivers[:3])}. (SHAP: {shap_res.get('reason', 'calculation failed')}).",
-            )
-            chart_records.append({
-                "title": "Top Predictive Drivers",
-                "cloudinary_url": None,
-                "cloudinary_public_id": None,
-                "fact_card": top_card,
-            })
-        _log_stage("chart uploads", time.perf_counter() - t_stage)
-        gc.collect()
-
-        t_stage = time.perf_counter()
-        insights = generate_insights(
-            inspection=inspection,
-            model_results=model_results,
-            target=detected_target,
-            analysis_type=analysis_type,
-            feature_importance=model_results.get("feature_importance"),
-        )
-        _log_stage("insights", time.perf_counter() - t_stage)
-        gc.collect()
-
-        t_stage = time.perf_counter()
-        bundle_bytes = model_results.get("bundle_bytes")
-        model_asset = {"uploaded": False}
-        if bundle_bytes:
-            model_asset = upload_private_file(bundle_bytes, session_id, f"model_{session_id}.pkl")
-
-        csv_buf = io.BytesIO()
-        cleaned_df.to_csv(csv_buf, index=False)
-        csv_bytes = csv_buf.getvalue()
-        dataset_asset = upload_private_file(csv_bytes, session_id, f"dataset_{session_id}.csv")
-        _log_stage("asset uploads", time.perf_counter() - t_stage)
-        gc.collect()
-
-        model_card = {
-            "session_id": session_id,
-            "schema": model_results.get("schema") or {str(col): str(dtype) for col, dtype in cleaned_df.dtypes.items()},
-            "model_asset": model_asset,
-            "analysis_snapshot": make_analysis_snapshot(model_results, inspection, cleaning_report),
-            "dataset_asset": dataset_asset,
-            "warnings": warnings_list,
-            "inspection": inspection,
-            "cleaning": cleaning_report,
-            "model_results": (
-                {k: v for k, v in model_results.items() if k not in ("bundle", "bundle_bytes")}
-                if isinstance(model_results, dict)
-                else model_results
-            ),
-            "cv_scores": model_results.get("model_card", {}).get("cv_scores", {}),
-            "chart_paths": chart_urls,
-            "chart_urls": chart_urls,
-            "insights": insights,
-            "notice": notice,
-            "status": "Analysis completed successfully!",
-            "dataset_summary": {
-                "rows": int(inspection.get("rows", len(cleaned_df))),
-                "target": detected_target or "not stored",
-                "best_model": model_results.get("best_model", "not stored"),
-                "score": model_results.get("auc", model_results.get("r2", model_results.get("accuracy", "not stored"))),
-            },
-        }
-
-        t_stage = time.perf_counter()
-        run_id = save_run_record(
             user_id=user_id,
-            filename=file.filename or "dataset.csv",
-            target=detected_target,
-            problem_type=model_results.get("problem_type") if isinstance(model_results, dict) else None,
-            model_card=model_card,
-            charts=chart_records,
-            insights=[{"text": insights, "source": "llm" if os.getenv("GROQ_API_KEY", "").strip() else "rules"}],
-            chat_messages=[{"role": "assistant", "content": insights}],
+            inspection=inspection,
+            notice=notice,
         )
-        _log_stage("saving", time.perf_counter() - t_stage)
-
-        del df, raw_charts
-        gc.collect()
-
-        clean_model_results = (
-            {k: v for k, v in model_results.items() if k not in ("bundle", "bundle_bytes")}
-            if isinstance(model_results, dict)
-            else model_results
-        )
-
-        resp_payload = {
-            "session_id": session_id,
-            "run_id": run_id,
-            "filename": file.filename,
-            "analysis_type": analysis_type,
-            "inspection": inspection,
-            "cleaning": cleaning_report,
-            "chart_paths": chart_urls,
-            "chart_urls": chart_urls,
-            "model_results": clean_model_results,
-            "insights": insights,
-            "warnings": warnings_list,
-            "status": "Analysis completed successfully!",
-        }
-        if notice:
-            resp_payload["notice"] = notice
-
-        return resp_payload
-
     except HTTPException:
         raise
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": f"Analysis failed: {str(e)}"})
+
+
+@app.post("/analyze/async", status_code=202)
+async def analyze_async(
+    request: Request,
+    file: UploadFile = File(...),
+    analysis_type: str = Form("auto"),
+    target_column: Optional[str] = Form(None),
+    user_id: str = Depends(get_current_user),
+):
+    """Validate upload immediately and start full analysis in a background job (prevents gateway timeouts)."""
+    content = await file.read()
+    filename = file.filename or "dataset.csv"
+    await file.close()
+
+    df, inspection, notice = _prepare_uploaded_dataframe(filename, content, analysis_type, target_column)
+    job_id = uuid.uuid4().hex
+    create_job_record(job_id=job_id, user_id=user_id, stage="queued")
+
+    worker = threading.Thread(
+        target=_execute_analysis_job,
+        args=(job_id, df, filename, analysis_type, user_id, inspection, notice),
+        daemon=True,
+    )
+    worker.start()
+
+    return JSONResponse(
+        status_code=202,
+        content={"job_id": job_id, "status": "queued", "stage": "queued"},
+    )
+
+
+@app.get("/jobs/{job_id}")
+def get_job_status(job_id: str, user_id: Any = Depends(get_current_user)):
+    """Poll background analysis job status and stage (owner-only)."""
+    uid = user_id if isinstance(user_id, str) else "00000000-0000-0000-0000-000000000001"
+    job = get_job_record(job_id, user_id=uid)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return job
 
 
 @app.get("/runs")

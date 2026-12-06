@@ -127,6 +127,20 @@ class Prediction(Base):
     run = relationship("Run", back_populates="predictions")
 
 
+class Job(Base):
+    """Represents a background analysis job so long pipelines never hit HTTP gateway timeouts."""
+    __tablename__ = "jobs"
+
+    id = Column(String, primary_key=True, index=True)
+    user_id = Column(String, nullable=True, index=True)
+    status = Column(String, nullable=False, default="queued")
+    stage = Column(String, nullable=False, default="queued")
+    run_id = Column(Integer, ForeignKey("runs.id", ondelete="SET NULL"), nullable=True)
+    error = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 def _create_engine(database_url: str):
     """Create a thread-safe SQLAlchemy engine configured for testing or pooling."""
     if database_url.startswith("sqlite:///:memory:"):
@@ -405,3 +419,100 @@ def delete_run_record(run_id: int, user_id: Optional[str] = None) -> bool:
         session.delete(run)
         session.commit()
         return True
+
+
+def _job_to_dict(job: Job) -> Dict[str, Any]:
+    return {
+        "job_id": job.id,
+        "id": job.id,
+        "user_id": job.user_id,
+        "status": job.status,
+        "stage": job.stage,
+        "run_id": job.run_id,
+        "error": job.error,
+        "created_at": job.created_at.isoformat() if job.created_at else None,
+        "updated_at": job.updated_at.isoformat() if job.updated_at else None,
+    }
+
+
+@with_database_fallback
+def create_job_record(job_id: str, user_id: Optional[str] = None, stage: str = "queued") -> Dict[str, Any]:
+    """Create a queued background analysis job record."""
+    initialize_database()
+    now = datetime.utcnow()
+    with SessionLocal() as session:
+        job = Job(
+            id=str(job_id),
+            user_id=str(user_id) if user_id else None,
+            status="queued",
+            stage=stage,
+            run_id=None,
+            error=None,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(job)
+        session.commit()
+        session.refresh(job)
+        return _job_to_dict(job)
+
+
+@with_database_fallback
+def update_job_record(
+    job_id: str,
+    *,
+    status: Optional[str] = None,
+    stage: Optional[str] = None,
+    run_id: Optional[int] = None,
+    error: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Update status/stage/run_id/error on an existing job record."""
+    initialize_database()
+    with SessionLocal() as session:
+        job = session.get(Job, str(job_id))
+        if not job:
+            return None
+        if status is not None:
+            job.status = status
+        if stage is not None:
+            job.stage = stage
+        if run_id is not None:
+            job.run_id = int(run_id)
+        if error is not None:
+            job.error = str(error)[:1000]
+        job.updated_at = datetime.utcnow()
+        session.commit()
+        session.refresh(job)
+        return _job_to_dict(job)
+
+
+@with_database_fallback
+def get_job_record(job_id: str, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Fetch a job by ID; returns None if missing or not owned by user_id."""
+    initialize_database()
+    with SessionLocal() as session:
+        job = session.get(Job, str(job_id))
+        if not job:
+            return None
+        if user_id is not None and job.user_id and str(job.user_id) != str(user_id):
+            return None
+        return _job_to_dict(job)
+
+
+@with_database_fallback
+def fail_interrupted_jobs(message: str = "Server restarted during analysis. Please run again.") -> int:
+    """Mark any stale queued or running jobs from a previous server process as failed."""
+    initialize_database()
+    now = datetime.utcnow()
+    with SessionLocal() as session:
+        stale_jobs = session.query(Job).filter(Job.status.in_(["queued", "running"])).all()
+        count = 0
+        for job in stale_jobs:
+            job.status = "failed"
+            job.stage = "failed"
+            job.error = message
+            job.updated_at = now
+            count += 1
+        if count:
+            session.commit()
+        return count

@@ -6,6 +6,7 @@ Streamlit Frontend — Editorial Minimalist Interface
 import io
 import json
 import os
+import time
 import uuid
 import numpy as np
 import pandas as pd
@@ -99,6 +100,48 @@ st.set_page_config(
 )
 
 inject_custom_css()
+
+
+_STAGE_PROGRESS = {
+    "queued": (15, "Queued for analysis on server..."),
+    "reading": (20, "Validating and reading dataset..."),
+    "cleaning": (30, "Cleaning dataset and resolving missing values..."),
+    "modeling": (50, "Training & cross-validating all 8 models + Ensemble..."),
+    "explaining": (70, "Computing SHAP model explanations..."),
+    "charts": (82, "Generating & uploading EDA and SHAP charts..."),
+    "insights": (90, "Synthesizing executive business insights..."),
+    "saving": (96, "Uploading model artifacts & saving run..."),
+    "done": (100, "Analysis finalized successfully."),
+}
+
+
+def _run_record_to_result(run_data: dict, analysis_type: str) -> dict:
+    """Convert a GET /runs/{run_id} payload into the session result dictionary expected by all UI tabs."""
+    mc = run_data.get("model_card") or {}
+    chart_urls = mc.get("chart_urls") or mc.get("chart_paths") or [
+        c.get("cloudinary_url") for c in run_data.get("charts", []) if c.get("cloudinary_url")
+    ]
+    insights_text = mc.get("insights")
+    if not insights_text and run_data.get("insights"):
+        insights_text = run_data["insights"][0].get("text", "")
+    res = {
+        "session_id": mc.get("session_id"),
+        "run_id": run_data.get("id"),
+        "filename": run_data.get("filename"),
+        "analysis_type": analysis_type,
+        "inspection": mc.get("inspection") or {},
+        "cleaning": mc.get("cleaning") or {},
+        "chart_paths": chart_urls,
+        "chart_urls": chart_urls,
+        "model_results": mc.get("model_results") or {},
+        "insights": insights_text or "",
+        "warnings": mc.get("warnings") or [],
+        "status": mc.get("status", "Analysis completed successfully!"),
+        "engine_used": "FastAPI Backend (Cloud REST API)",
+    }
+    if mc.get("notice"):
+        res["notice"] = mc["notice"]
+    return res
 
 
 def api_request(method: str, endpoint: str, **kwargs) -> requests.Response:
@@ -352,7 +395,7 @@ if uploaded and analyze_btn:
         df_raw = pd.DataFrame()
 
     result = None
-    progress_bar.progress(20, text="Uploading dataset to analysis engine...")
+    progress_bar.progress(10, text="Uploading dataset to analysis engine...")
 
     try:
         uploaded.seek(0)
@@ -360,18 +403,97 @@ if uploaded and analyze_btn:
         if target_column_choice:
             data_payload["target_column"] = target_column_choice
 
-        progress_bar.progress(45, text="Running autonomous data pipeline, model tournaments & insights...")
         api_res = api_request(
             "POST",
-            "/analyze",
+            "/analyze/async",
             files={"file": (uploaded.name, uploaded.getvalue(), "application/octet-stream")},
             data=data_payload,
-            timeout=ANALYZE_TIMEOUT,
+            timeout=60,
         )
-        if api_res.status_code == 200:
-            result = api_res.json()
-            result["engine_used"] = "FastAPI Backend (Cloud REST API)"
-            progress_bar.progress(100, text="Analysis finalized successfully.")
+
+        if api_res.status_code == 202:
+            job_id = api_res.json().get("job_id")
+            progress_bar.progress(15, text="Queued for analysis on server...")
+            disconnect_since = None
+
+            while True:
+                time.sleep(3)
+                try:
+                    job_res = api_request("GET", f"/jobs/{job_id}", timeout=15)
+                except (ConnectionError, requests.exceptions.RequestException):
+                    if disconnect_since is None:
+                        disconnect_since = time.monotonic()
+                    if time.monotonic() - disconnect_since > 180:
+                        st.error("Lost connection to analysis server for more than 3 minutes. Please try again.")
+                        progress_bar.empty()
+                        break
+                    progress_bar.progress(35, text="Connecting to analysis server, please wait...")
+                    continue
+
+                if job_res.status_code in (502, 503, 504):
+                    if disconnect_since is None:
+                        disconnect_since = time.monotonic()
+                    if time.monotonic() - disconnect_since > 180:
+                        st.error(f"Analysis server unavailable ({job_res.status_code}). Please try again.")
+                        progress_bar.empty()
+                        break
+                    progress_bar.progress(35, text="Analysis server is busy or restarting, please wait...")
+                    continue
+
+                disconnect_since = None
+
+                if job_res.status_code != 200:
+                    try:
+                        err_detail = job_res.json().get("detail") or job_res.text
+                    except Exception:
+                        err_detail = job_res.text
+                    st.error(f"Analysis job failed ({job_res.status_code}): {err_detail}")
+                    progress_bar.empty()
+                    break
+
+                job_data = job_res.json()
+                status = job_data.get("status", "running")
+                stage = job_data.get("stage", status)
+
+                if status == "done":
+                    run_id_done = job_data.get("run_id")
+                    progress_bar.progress(98, text="Loading completed analysis results...")
+                    run_res = api_request("GET", f"/runs/{run_id_done}", timeout=30)
+                    if run_res.status_code == 200:
+                        result = _run_record_to_result(run_res.json(), analysis_type)
+                        progress_bar.progress(100, text="Analysis finalized successfully.")
+                    else:
+                        st.error(f"Failed to load completed run ({run_res.status_code}): {run_res.text}")
+                        progress_bar.empty()
+                    break
+                elif status == "failed":
+                    st.error(job_data.get("error") or "Analysis failed on the server.")
+                    progress_bar.empty()
+                    break
+                else:
+                    pct, msg = _STAGE_PROGRESS.get(stage, (50, f"Running stage: {stage}..."))
+                    progress_bar.progress(pct, text=msg)
+
+        elif api_res.status_code == 404:
+            progress_bar.progress(45, text="Running autonomous data pipeline, model tournaments & insights...")
+            sync_res = api_request(
+                "POST",
+                "/analyze",
+                files={"file": (uploaded.name, uploaded.getvalue(), "application/octet-stream")},
+                data=data_payload,
+                timeout=ANALYZE_TIMEOUT,
+            )
+            if sync_res.status_code == 200:
+                result = sync_res.json()
+                result["engine_used"] = "FastAPI Backend (Cloud REST API)"
+                progress_bar.progress(100, text="Analysis finalized successfully.")
+            else:
+                try:
+                    err_detail = sync_res.json().get("detail") or sync_res.json().get("error") or sync_res.text
+                except Exception:
+                    err_detail = sync_res.text
+                st.error(f"Analysis failed ({sync_res.status_code}): {err_detail}")
+                progress_bar.empty()
         else:
             try:
                 err_detail = api_res.json().get("detail") or api_res.json().get("error") or api_res.text
