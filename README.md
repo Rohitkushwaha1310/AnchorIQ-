@@ -103,19 +103,18 @@ cp .env.example .env
 ```
 Edit `.env` with your Supabase and Cloudinary credentials:
 ```ini
-# Supabase: Project Settings > Database > Connection string.
-# Use the Session pooler URI for deployed/serverless environments.
+
 SUPABASE_DB_URL=postgresql://postgres.[project-ref]:[password]@[pooler-host]:6543/postgres?sslmode=require
 
-# Cloudinary: Dashboard > API Environment variable values.
+
 CLOUDINARY_CLOUD_NAME=your_cloud_name
 CLOUDINARY_API_KEY=your_api_key
 CLOUDINARY_API_SECRET=your_api_secret
 
-# Optional: Free tier Groq API key (https://console.groq.com)
+
 GROQ_API_KEY=your_key_here
 
-# Maximum upload limit in Megabytes (default: 20)
+
 MAX_UPLOAD_SIZE_MB=20
 ```
 > **Note**: Keep credentials only in `.env` or your deployment secret manager; never commit them. Supabase PostgreSQL is the primary database. If it is not configured or becomes unavailable, AnchorIQ switches to the emergency SQLite file configured by `ANCHORIQ_EMERGENCY_DB_PATH`; inspect `/health` for the active storage mode. Cloudinary stores charts publicly and datasets, model artifacts, and PDF reports as authenticated raw assets. If Cloudinary upload fails, those artifacts stay local as emergency fallback copies. Set `GROQ_API_KEY` blank to use rule-based insights.
