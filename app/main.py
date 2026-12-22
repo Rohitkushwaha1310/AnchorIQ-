@@ -454,29 +454,30 @@ def _run_analysis_pipeline(
 
     _notify("explaining")
     t_stage = time.perf_counter()
-    shap_card = None
-    shap_chart_bytes = None
-    shap_res = {"applicable": False, "reason": "No model trained."}
+    driver_card = None
+    driver_chart_bytes = None
+    explain_res = {"applicable": False, "reason": "No model trained."}
 
     if model_results.get("best_model") and model_results.get("best_model") != "Baseline":
         try:
             raw_pipe = (model_results.get("bundle") or {}).get("raw_pipeline")
             feature_cols = [c for c in cleaned_df.columns if c != detected_target]
             if raw_pipe is not None:
-                shap_res = explain_winning_model(
+                explain_res = explain_winning_model(
                     pipeline=raw_pipe,
                     X=cleaned_df[feature_cols],
                     session_id=session_id,
+                    feature_importance=model_results.get("feature_importance"),
                 )
-                if shap_res.get("applicable"):
-                    shap_chart_bytes = shap_res.get("chart_bytes")
-                    shap_card = shap_res.get("fact_card")
-                elif shap_res.get("reason"):
-                    warnings_list.append(f"SHAP explanation: {shap_res['reason']}")
+                if explain_res.get("applicable"):
+                    driver_chart_bytes = explain_res.get("chart_bytes")
+                    driver_card = explain_res.get("fact_card")
+                elif explain_res.get("reason"):
+                    warnings_list.append(f"Feature explanation: {explain_res['reason']}")
         except Exception as se:
-            shap_res = {"applicable": False, "reason": str(se)}
-            warnings_list.append(f"SHAP explanation error: {str(se)}")
-    _log_stage("shap", time.perf_counter() - t_stage)
+            explain_res = {"applicable": False, "reason": str(se)}
+            warnings_list.append(f"Feature explanation error: {str(se)}")
+    _log_stage("explaining", time.perf_counter() - t_stage)
     gc.collect()
 
     _notify("charts")
@@ -518,21 +519,21 @@ def _run_analysis_pipeline(
             warnings_list.append(warning_msg)
             logger.warning(warning_msg)
 
-    if shap_chart_bytes:
-        uploaded_shap = _upload_chart_with_retry(shap_chart_bytes, session_id, "SHAP Global Drivers")
-        shap_sec_url = uploaded_shap.get("secure_url")
-        shap_ref = shap_sec_url or f"charts/{session_id}/shap_global_drivers.png"
-        chart_urls.append(shap_ref)
-        if not shap_sec_url and not (os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST")):
-            reason = uploaded_shap.get("error", "Failed to upload after 3 retries")
-            warning_msg = f"SHAP Global Drivers: {reason}"
+    if driver_chart_bytes:
+        uploaded_drivers = _upload_chart_with_retry(driver_chart_bytes, session_id, "Top Feature Drivers")
+        driver_sec_url = uploaded_drivers.get("secure_url")
+        driver_ref = driver_sec_url or f"charts/{session_id}/top_feature_drivers.png"
+        chart_urls.append(driver_ref)
+        if not driver_sec_url and not (os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST")):
+            reason = uploaded_drivers.get("error", "Failed to upload after 3 retries")
+            warning_msg = f"Top Feature Drivers: {reason}"
             warnings_list.append(warning_msg)
-            logger.warning(f"SHAP chart upload failed: {reason}")
+            logger.warning(f"Feature drivers chart upload failed: {reason}")
         chart_records.append({
-            "title": "SHAP Global Drivers",
-            "cloudinary_url": shap_sec_url,
-            "cloudinary_public_id": uploaded_shap.get("public_id"),
-            "fact_card": shap_card or {"title": "SHAP Global Drivers", "numbers": [], "finding": "SHAP feature impact analysis."},
+            "title": "Top Feature Drivers",
+            "cloudinary_url": driver_sec_url,
+            "cloudinary_public_id": uploaded_drivers.get("public_id"),
+            "fact_card": driver_card or {"title": "Top Feature Drivers", "numbers": [], "finding": "Trained model feature importance analysis."},
         })
     elif model_results.get("feature_importance"):
         fi = model_results["feature_importance"]
@@ -540,7 +541,7 @@ def _run_analysis_pipeline(
         top_card = build_fact_card(
             "Top Predictive Drivers",
             numbers=[f"Top: {top_drivers[0]}" if top_drivers else "N/A", f"Total: {len(top_drivers)}"],
-            finding=f"Primary model drivers: {', '.join(top_drivers[:3])}. (SHAP: {shap_res.get('reason', 'calculation failed')}).",
+            finding=f"Primary model drivers: {', '.join(top_drivers[:3])}. ({explain_res.get('reason', 'feature importance summary')}).",
         )
         chart_records.append({
             "title": "Top Predictive Drivers",

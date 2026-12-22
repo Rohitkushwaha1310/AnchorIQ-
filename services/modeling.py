@@ -36,28 +36,6 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder, OneHotEncoder, StandardScaler, label_binarize
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor, export_text
 
-try:
-    import sys
-    if sys.version_info >= (3, 14) and sys.platform == "win32":
-        HAS_XGB = False
-    else:
-        from xgboost import XGBClassifier, XGBRegressor
-        HAS_XGB = True
-except Exception:
-    HAS_XGB = False
-
-try:
-    from lightgbm import LGBMClassifier, LGBMRegressor
-    HAS_LGBM = True
-except Exception:
-    HAS_LGBM = False
-
-try:
-    from catboost import CatBoostClassifier, CatBoostRegressor
-    HAS_CATBOOST = True
-except Exception:
-    HAS_CATBOOST = False
-
 warnings.filterwarnings("ignore", category=UserWarning, module="sklearn")
 
 ENABLED_MODELS = [
@@ -69,9 +47,6 @@ ENABLED_MODELS = [
     "Random Forest",
     "Extra Trees",
     "HistGradientBoosting",
-    "LightGBM",
-    "XGBoost",
-    "CatBoost",
 ]
 
 
@@ -304,33 +279,6 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
             except Exception as exc:
                 notes.append(f"Extra Trees failed: Init failed: {exc}")
                 cv_results["Extra Trees"] = {"error": f"Init failed: {exc}"}
-        if "LightGBM" in ENABLED_MODELS and HAS_LGBM:
-            try:
-                candidates.append(("LightGBM", LGBMClassifier(n_estimators=60, class_weight="balanced", verbosity=-1, n_jobs=1, random_state=42)))
-            except Exception as exc:
-                notes.append(f"LightGBM failed: Init failed: {exc}")
-                cv_results["LightGBM"] = {"error": f"Init failed: {exc}"}
-        if "XGBoost" in ENABLED_MODELS and HAS_XGB:
-            try:
-                weight = float((y == 0).sum() / max((y == 1).sum(), 1)) if len(classes) == 2 else 1.0
-                candidates.append(("XGBoost", XGBClassifier(n_estimators=40, max_depth=4, learning_rate=0.08, scale_pos_weight=weight, eval_metric="logloss", verbosity=0, n_jobs=1, random_state=42)))
-            except Exception as exc:
-                notes.append(f"XGBoost failed: Init failed: {exc}")
-                cv_results["XGBoost"] = {"error": f"Init failed: {exc}"}
-        if "CatBoost" in ENABLED_MODELS:
-            if not HAS_CATBOOST:
-                notes.append("CatBoost is not installed or failed to import.")
-                cv_results["CatBoost"] = {"error": "CatBoost not installed or failed to import"}
-            else:
-                try:
-                    try:
-                        cb_clf = CatBoostClassifier(iterations=60, verbose=0, random_state=42, auto_class_weights="Balanced", thread_count=1)
-                    except Exception:
-                        cb_clf = CatBoostClassifier(iterations=60, verbose=0, random_state=42, thread_count=1)
-                    candidates.append(("CatBoost", cb_clf))
-                except Exception as exc:
-                    notes.append(f"CatBoost failed: Init failed: {exc}")
-                    cv_results["CatBoost"] = {"error": f"Init failed: {exc}"}
     else:
         if "Ridge" in ENABLED_MODELS:
             try:
@@ -374,29 +322,6 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
             except Exception as exc:
                 notes.append(f"Extra Trees failed: Init failed: {exc}")
                 cv_results["Extra Trees"] = {"error": f"Init failed: {exc}"}
-        if "LightGBM" in ENABLED_MODELS and HAS_LGBM:
-            try:
-                candidates.append(("LightGBM", LGBMRegressor(n_estimators=60, verbosity=-1, n_jobs=1, random_state=42)))
-            except Exception as exc:
-                notes.append(f"LightGBM failed: Init failed: {exc}")
-                cv_results["LightGBM"] = {"error": f"Init failed: {exc}"}
-        if "XGBoost" in ENABLED_MODELS and HAS_XGB:
-            try:
-                candidates.append(("XGBoost", XGBRegressor(n_estimators=40, max_depth=4, learning_rate=0.08, objective="reg:squarederror", verbosity=0, n_jobs=1, random_state=42)))
-            except Exception as exc:
-                notes.append(f"XGBoost failed: Init failed: {exc}")
-                cv_results["XGBoost"] = {"error": f"Init failed: {exc}"}
-        if "CatBoost" in ENABLED_MODELS:
-            if not HAS_CATBOOST:
-                notes.append("CatBoost is not installed or failed to import.")
-                cv_results["CatBoost"] = {"error": "CatBoost not installed or failed to import"}
-            else:
-                try:
-                    cb_reg = CatBoostRegressor(iterations=60, verbose=0, random_state=42, thread_count=1)
-                    candidates.append(("CatBoost", cb_reg))
-                except Exception as exc:
-                    notes.append(f"CatBoost failed: Init failed: {exc}")
-                    cv_results["CatBoost"] = {"error": f"Init failed: {exc}"}
 
     baseline_pipe = Pipeline([("preprocessor", clone(preprocessor)), ("model", baseline_estimator)])
     baseline_scores, baseline_error = _safe_score(baseline_pipe, X, y, cv, scoring)
@@ -678,10 +603,9 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
 
     lr_score = cv_results.get("Logistic Regression", {}).get("mean", cv_results.get("Ridge", {}).get("mean", 0.0))
     rf_score = cv_results.get("Random Forest", {}).get("mean", 0.0)
-    xgb_score = cv_results.get("XGBoost", {}).get("mean", 0.0)
+    hgb_score = cv_results.get("HistGradientBoosting", {}).get("mean", 0.0)
     dt_score = cv_results.get("Decision Tree", {}).get("mean", 0.0)
     et_score = cv_results.get("Extra Trees", {}).get("mean", 0.0)
-    cb_score = cv_results.get("CatBoost", {}).get("mean", 0.0)
     ens_score = cv_results.get("Ensemble", {}).get("mean", 0.0)
     accuracy = round(float(accuracy_score(y_test, test_preds)) * 100, 2) if is_classification else round(float(best_score * 100), 2)
     return {
@@ -692,10 +616,9 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
         "r2_score": round(float(best_score), 4) if not is_classification else None,
         "lr_score": round(float(lr_score), 4) if isinstance(lr_score, (int, float)) else 0.0,
         "rf_score": round(float(rf_score), 4) if isinstance(rf_score, (int, float)) else 0.0,
-        "xgb_score": round(float(xgb_score), 4) if isinstance(xgb_score, (int, float)) else 0.0,
+        "hgb_score": round(float(hgb_score), 4) if isinstance(hgb_score, (int, float)) else 0.0,
         "dt_score": round(float(dt_score), 4) if isinstance(dt_score, (int, float)) else 0.0,
         "et_score": round(float(et_score), 4) if isinstance(et_score, (int, float)) else 0.0,
-        "cb_score": round(float(cb_score), 4) if isinstance(cb_score, (int, float)) else 0.0,
         "ensemble_score": round(float(ens_score), 4) if isinstance(ens_score, (int, float)) else 0.0,
         "decision_rules": decision_rules,
         "ensemble_kept": ensemble_kept,

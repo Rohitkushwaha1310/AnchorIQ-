@@ -106,9 +106,9 @@ _STAGE_PROGRESS = {
     "queued": (15, "Queued for analysis on server..."),
     "reading": (20, "Validating and reading dataset..."),
     "cleaning": (30, "Cleaning dataset and resolving missing values..."),
-    "modeling": (50, "Training & cross-validating all 8 models + Ensemble..."),
-    "explaining": (70, "Computing SHAP model explanations..."),
-    "charts": (82, "Generating & uploading EDA and SHAP charts..."),
+    "modeling": (50, "Training & cross-validating all 5 models + Ensemble..."),
+    "explaining": (70, "Computing feature importance explanations..."),
+    "charts": (82, "Generating & uploading EDA and feature driver charts..."),
     "insights": (90, "Synthesizing executive business insights..."),
     "saving": (96, "Uploading model artifacts & saving run..."),
     "done": (100, "Analysis finalized successfully."),
@@ -716,7 +716,7 @@ if "result" in st.session_state:
                         {"Model": "Decision Tree", "Score": ml.get("dt_score", "—"), "Status": "Champion" if best_model_name == "Decision Tree" else ""},
                         {"Model": "Random Forest", "Score": ml.get("rf_score", "—"), "Status": "Champion" if best_model_name == "Random Forest" else ""},
                         {"Model": "Extra Trees", "Score": ml.get("et_score", "—"), "Status": "Champion" if best_model_name == "Extra Trees" else ""},
-                        {"Model": "XGBoost", "Score": ml.get("xgb_score", "—"), "Status": "Champion" if best_model_name == "XGBoost" else ""},
+                        {"Model": "HistGradientBoosting", "Score": ml.get("hgb_score", "—"), "Status": "Champion" if best_model_name == "HistGradientBoosting" else ""},
                         {"Model": "Ensemble", "Score": ml.get("ensemble_score", "—"), "Status": "Champion" if best_model_name == "Ensemble" else ""},
                     ]
                     safe_dataframe(pd.DataFrame(cmp_data), use_container_width=True, hide_index=True)
@@ -1062,7 +1062,7 @@ if "result" in st.session_state:
                             st.info("No specific explanatory drivers returned.")
 
                         if pred_res.get("shap_status"):
-                            st.caption(f"Explanation Engine: {pred_res.get('shap_status')}")
+                            st.caption(f"Attribution Engine: {pred_res.get('shap_status')}")
 
     with tab9:
         st.markdown("### Assistant Chat")

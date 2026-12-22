@@ -170,8 +170,8 @@ def test_telco_churn_end_to_end(api_client):
 
     assert data["inspection"]["target_column"] == "Churn"
     assert data["model_results"].get("best_model") in [
-        "Logistic Regression", "Random Forest", "XGBoost", "HistGradientBoosting", "LightGBM",
-        "Ensemble", "CatBoost", "Extra Trees", "Decision Tree", "Ridge"
+        "Logistic Regression", "Random Forest", "HistGradientBoosting",
+        "Ensemble", "Extra Trees", "Decision Tree", "Ridge", "ElasticNet", "Lasso"
     ]
     assert len(data["chart_paths"]) > 0
 
@@ -203,9 +203,6 @@ def test_telco_all_enabled_models_and_all_charts(api_client):
         "HistGradientBoosting",
         "Random Forest",
         "Extra Trees",
-        "LightGBM",
-        "XGBoost",
-        "CatBoost",
         "Ensemble",
     ]
     for model_name in expected_models:
@@ -215,7 +212,7 @@ def test_telco_all_enabled_models_and_all_charts(api_client):
         assert "mean" in res or "error" in res, f"Model '{model_name}' missing evaluation: {res}"
 
     chart_paths = data.get("chart_paths") or data.get("chart_urls") or []
-    assert len(chart_paths) >= 6, f"Expected all 5 EDA charts + SHAP chart, got {len(chart_paths)}"
+    assert len(chart_paths) >= 6, f"Expected all 5 EDA charts + feature driver chart, got {len(chart_paths)}"
 
 
 def test_upload_safeguards_invalid_extension(api_client):

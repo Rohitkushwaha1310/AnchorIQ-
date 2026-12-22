@@ -372,27 +372,29 @@ def generate_pdf_report(
     cv_scores = ml.get("cv_scores") or snap.get("cv_scores") or {}
     lr_score = ml.get("lr_score", cv_scores.get("Logistic Regression", cv_scores.get("Ridge", 0.0)))
     rf_score = ml.get("rf_score", cv_scores.get("Random Forest", 0.0))
-    xgb_score = ml.get("xgb_score", cv_scores.get("XGBoost", 0.0))
+    hgb_score = ml.get("hgb_score", cv_scores.get("HistGradientBoosting", 0.0))
 
-    try:
-        lr_str = f"{float(lr_score):.4f}"
-    except (TypeError, ValueError):
-        lr_str = "0.0000"
-    try:
-        rf_str = f"{float(rf_score):.4f}"
-    except (TypeError, ValueError):
-        rf_str = "0.0000"
-    try:
-        xgb_str = f"{float(xgb_score):.4f}"
-    except (TypeError, ValueError):
-        xgb_str = "0.0000"
+    def _fmt_cv(val):
+        if isinstance(val, dict):
+            val = val.get("mean", 0.0)
+        try:
+            return f"{float(val):.4f}"
+        except (TypeError, ValueError):
+            return "0.0000"
+
+    lr_str = _fmt_cv(lr_score)
+    rf_str = _fmt_cv(rf_score)
+    hgb_str = _fmt_cv(hgb_score)
 
     m_rows = [
         ["Model Architecture", score_col_name, "Evaluation Status"],
         ["Logistic Regression / Ridge", lr_str, "Baseline Linear"],
-        ["Random Forest (Ensemble)", rf_str, "Bagging Non-Linear"],
-        ["XGBoost (Gradient Boosted)", xgb_str, "Gradient Boosting"],
+        ["Random Forest (Bagging)", rf_str, "Tree Ensemble"],
+        ["HistGradientBoosting", hgb_str, "Histogram Boosting"],
     ]
+    ens_val = ml.get("ensemble_score", cv_scores.get("Ensemble"))
+    if ens_val is not None:
+        m_rows.append(["Ensemble (Top-3 Blending)", _fmt_cv(ens_val), "Soft Voting / Averaging"])
 
     tbl_rows = []
     for i, r in enumerate(m_rows):
@@ -408,7 +410,7 @@ def generate_pdf_report(
     ]
 
     for idx_r, row in enumerate(m_rows[1:], 1):
-        if best_name.lower() in row[0].lower() or (best_name.lower().startswith("xgb") and "xgboost" in row[0].lower()):
+        if best_name.lower() in row[0].lower() or (best_name.lower().startswith("hist") and "histgradientboosting" in row[0].lower()):
             t_styles.append(("BACKGROUND", (0, idx_r), (-1, idx_r), colors.HexColor("#D1FAE5")))
             t_styles.append(("TEXTCOLOR", (0, idx_r), (-1, idx_r), colors.HexColor("#065F46")))
 

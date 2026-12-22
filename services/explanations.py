@@ -1,104 +1,121 @@
-"""SHAP model explanations and feature attribution service."""
+"""Feature-importance model explanations and attribution service."""
 from __future__ import annotations
 
-import os
 import io
+import os
 import tempfile
-os.environ.setdefault("MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), "anchoriq_mplconfig"))
 from typing import Any, Dict, List, Optional, Tuple
-import numpy as np
-import pandas as pd
+
+os.environ.setdefault("MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), "anchoriq_mplconfig"))
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-
-try:
-    import shap
-    HAS_SHAP = True
-except Exception:
-    HAS_SHAP = False
+import numpy as np
+import pandas as pd
 
 
 def is_tree_model(estimator: Any) -> bool:
     """Check if the estimator is a tree-based model."""
     name = type(estimator).__name__.lower()
-    return any(k in name for k in ["forest", "tree", "xgb", "lgbm", "gradientboost"])
+    return any(k in name for k in ["forest", "tree", "gradientboost"])
+
+
+def _extract_feature_importance(
+    pipeline: Any,
+    fallback_features: Optional[List[str]] = None,
+    top_feature_importance: Optional[Dict[str, float]] = None,
+) -> Dict[str, float]:
+    """Extract normalized feature importance weights from a fitted pipeline or fallback map."""
+    if top_feature_importance:
+        return dict(top_feature_importance)
+
+    model = getattr(pipeline, "named_steps", {}).get("model", pipeline)
+    preprocessor = getattr(pipeline, "named_steps", {}).get("preprocessor", None)
+
+    names: List[str] = list(fallback_features or [])
+    if preprocessor is not None:
+        try:
+            names = [f.split("__", 1)[-1] for f in preprocessor.get_feature_names_out()]
+        except Exception:
+            pass
+
+    values = getattr(model, "feature_importances_", None)
+    if values is None and hasattr(model, "coef_"):
+        coef = np.asarray(model.coef_)
+        values = np.abs(coef[0] if coef.ndim > 1 else coef)
+
+    if values is None and hasattr(model, "estimators_"):
+        member_importances = []
+        for est in model.estimators_:
+            sub_vals = getattr(est, "feature_importances_", None)
+            if sub_vals is None and hasattr(est, "coef_"):
+                c = np.asarray(est.coef_)
+                sub_vals = np.abs(c[0] if c.ndim > 1 else c)
+            if sub_vals is not None:
+                arr = np.asarray(sub_vals, dtype=float)
+                total = float(np.sum(arr))
+                if total > 0:
+                    arr = arr / total
+                member_importances.append(arr)
+        if member_importances:
+            min_len = min(len(a) for a in member_importances)
+            values = np.mean([a[:min_len] for a in member_importances], axis=0)
+
+    if values is None:
+        return {}
+
+    arr_vals = np.asarray(values, dtype=float).ravel()
+    if not names or len(names) < len(arr_vals):
+        names = [names[i] if i < len(names) else f"feature_{i}" for i in range(len(arr_vals))]
+    return {
+        k: round(float(v), 4)
+        for k, v in sorted(zip(names[:len(arr_vals)], arr_vals), key=lambda item: abs(item[1]), reverse=True)
+    }
 
 
 def explain_winning_model(
     pipeline: Any,
     X: pd.DataFrame,
     session_id: str,
-    charts_dir: Optional[str] = None
+    charts_dir: Optional[str] = None,
+    feature_importance: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
-    """
-    Generate SHAP summary for the winning model if applicable.
-    Uses TreeExplainer for tree models, sampled Explainer capped at 100 rows otherwise.
-    If SHAP is not applicable or not installed, skips and states why.
-    """
+    """Generate a global feature importance chart and driver summary for the winning model."""
     if charts_dir:
         os.makedirs(charts_dir, exist_ok=True)
 
-    if not HAS_SHAP:
-        return {
-            "applicable": False,
-            "reason": "SHAP library ('shap') is not installed in the environment.",
-            "chart_path": None,
-            "top_drivers": [],
-            "fact_card": None,
-        }
-
     try:
-        model = getattr(pipeline, "named_steps", {}).get("model", pipeline)
-        preprocessor = getattr(pipeline, "named_steps", {}).get("preprocessor", None)
+        importance_map = _extract_feature_importance(
+            pipeline,
+            fallback_features=list(X.columns),
+            top_feature_importance=feature_importance,
+        )
+        if not importance_map:
+            return {
+                "applicable": False,
+                "reason": "Feature importance is unavailable for this model architecture.",
+                "chart_path": None,
+                "top_drivers": [],
+                "fact_card": None,
+            }
 
-        is_tree = is_tree_model(model)
-        max_sample = 500 if is_tree else 200
-        n_sample = min(max_sample, len(X))
-        if len(X) > max_sample:
-            X_sample = X.sample(n=max_sample, random_state=42).copy()
-        else:
-            X_sample = X.copy()
+        sorted_items = sorted(importance_map.items(), key=lambda item: abs(item[1]), reverse=True)[:10]
+        top_drivers = [{"feature": feat, "importance_weight": round(float(val), 4)} for feat, val in sorted_items]
 
-        if preprocessor is not None:
-            try:
-                X_trans = preprocessor.transform(X_sample)
-                feature_names = [f.split("__")[-1] for f in preprocessor.get_feature_names_out()]
-            except Exception:
-                X_trans = X_sample.select_dtypes(include=[np.number]).to_numpy()
-                feature_names = list(X_sample.select_dtypes(include=[np.number]).columns)
-        else:
-            X_trans = X_sample.select_dtypes(include=[np.number]).to_numpy()
-            feature_names = list(X_sample.select_dtypes(include=[np.number]).columns)
-
-        if is_tree:
-            explainer = shap.TreeExplainer(model)
-        else:
-            bg_size = min(100, len(X_trans))
-            if len(X_trans) > bg_size:
-                np.random.seed(42)
-                bg_indices = np.random.choice(len(X_trans), size=bg_size, replace=False)
-                bg = X_trans[bg_indices]
-            else:
-                bg = X_trans
-            explainer = shap.Explainer(model.predict, bg)
-
-        shap_vals = explainer(X_trans)
-        vals = shap_vals.values if hasattr(shap_vals, "values") else np.asarray(shap_vals)
-        if vals.ndim == 3:
-            vals = vals[:, :, 1] if vals.shape[2] == 2 else vals[:, :, 0]
-
-        mean_abs = np.mean(np.abs(vals), axis=0)
-        indices = np.argsort(mean_abs)[::-1][:10]
-        top_drivers = [
-            {"feature": feature_names[i] if i < len(feature_names) else f"feature_{i}", "shap_weight": round(float(mean_abs[i]), 4)}
-            for i in indices
-        ]
+        plot_items = list(reversed(sorted_items))
+        feat_labels = [item[0] for item in plot_items]
+        feat_values = [float(item[1]) for item in plot_items]
 
         buf = io.BytesIO()
-        fig = plt.figure(figsize=(9, 6))
-        shap.summary_plot(vals, X_trans, feature_names=feature_names, show=False, max_display=10)
-        plt.title("SHAP Feature Importance & Impact Summary", fontsize=12, fontweight="bold", pad=12)
+        fig, ax = plt.subplots(figsize=(9, 5.5))
+        bars = ax.barh(feat_labels, feat_values, color="#1F6B58")
+        ax.set_xlabel("Relative Importance Weight")
+        ax.set_title("Top Predictive Feature Drivers", fontsize=12, fontweight="bold", pad=12)
+        ax.grid(axis="x", linestyle="--", alpha=0.35)
+        ax.set_axisbelow(True)
+        for bar, val in zip(bars, feat_values):
+            ax.text(val, bar.get_y() + bar.get_height() / 2, f" {val:.4f}", va="center", fontsize=8.5)
         plt.tight_layout()
         fig.savefig(buf, format="png", dpi=110, bbox_inches="tight")
         plt.close(fig)
@@ -109,7 +126,7 @@ def explain_winning_model(
         chart_path = None
         if charts_dir and os.path.exists(charts_dir):
             try:
-                chart_path = os.path.join(charts_dir, "09_shap_summary.png").replace("\\", "/")
+                chart_path = os.path.join(charts_dir, "09_feature_drivers.png").replace("\\", "/")
                 with open(chart_path, "wb") as f:
                     f.write(chart_bytes)
             except Exception:
@@ -117,10 +134,14 @@ def explain_winning_model(
 
         top_names = [d["feature"] for d in top_drivers[:3]]
         fact_card = {
-            "title": "SHAP Global Drivers",
+            "title": "Top Feature Drivers",
             "local_path": chart_path,
-            "numbers": [f"Top: {top_names[0]}" if top_names else "N/A", f"Drivers: {len(top_drivers)}", f"Sample: {n_sample} rows"],
-            "finding": f"SHAP analysis identified {', '.join(top_names)} as the primary predictive drivers.",
+            "numbers": [
+                f"Top: {top_names[0]}" if top_names else "N/A",
+                f"Drivers: {len(top_drivers)}",
+                f"Rows: {len(X):,}",
+            ],
+            "finding": f"Model feature importance identified {', '.join(top_names)} as the primary predictive drivers.",
         }
 
         return {
@@ -135,7 +156,7 @@ def explain_winning_model(
     except Exception as exc:
         return {
             "applicable": False,
-            "reason": f"SHAP calculation could not run on this model architecture: {str(exc)}",
+            "reason": f"Feature importance explanation could not run: {str(exc)}",
             "chart_path": None,
             "top_drivers": [],
             "fact_card": None,
@@ -146,65 +167,24 @@ def explain_single_prediction(
     pipeline: Any,
     input_df: pd.DataFrame,
     features: List[str],
-    top_feature_importance: Optional[Dict[str, float]] = None
+    top_feature_importance: Optional[Dict[str, float]] = None,
 ) -> Tuple[List[str], str]:
-    """
-    Return top 3 reasons for a single prediction.
-    If SHAP is available and applicable, uses SHAP values.
-    Otherwise, uses trained feature importance and clearly states why SHAP was skipped.
-    """
-    model = getattr(pipeline, "named_steps", {}).get("model", pipeline)
-    preprocessor = getattr(pipeline, "named_steps", {}).get("preprocessor", None)
-
-    if HAS_SHAP and model is not None and preprocessor is not None:
-        try:
-            X_trans = preprocessor.transform(input_df)
-            feat_names = [f.split("__")[-1] for f in preprocessor.get_feature_names_out()]
-
-            if is_tree_model(model):
-                explainer = shap.TreeExplainer(model)
-                sv = explainer.shap_values(X_trans)
-                if isinstance(sv, list) and len(sv) == 2:
-                    sv = sv[1]
-                elif hasattr(sv, "values"):
-                    sv = sv.values
-                if sv.ndim > 1:
-                    sv = sv[0]
-                abs_indices = np.argsort(np.abs(sv))[::-1][:3]
-                reasons = []
-                for idx in abs_indices:
-                    fname = feat_names[idx] if idx < len(feat_names) else f"feature_{idx}"
-                    imp = float(sv[idx])
-                    val = input_df[fname].iloc[0] if fname in input_df.columns else "N/A"
-                    sign_str = "+" if imp >= 0 else ""
-                    reasons.append(f"{fname} = {val} ({sign_str}{imp:.3f} SHAP impact)")
-                return reasons, "TreeExplainer SHAP attribution"
-        except Exception:
-            pass
-
-    why_skipped = (
-        "SHAP not installed in environment; ranked by trained feature importance."
-        if not HAS_SHAP
-        else "SHAP not applicable for this model pipeline; ranked by trained feature importance."
+    """Return top 3 drivers for a single prediction using trained feature importance."""
+    engine_label = "Trained model feature importance attribution"
+    fi = _extract_feature_importance(
+        pipeline,
+        fallback_features=features,
+        top_feature_importance=top_feature_importance,
     )
-
-    fi = top_feature_importance or {}
-    if not fi:
-        raw_imp = getattr(model, "feature_importances_", None)
-        if raw_imp is None and hasattr(model, "coef_"):
-            raw_imp = np.abs(model.coef_[0] if model.coef_.ndim > 1 else model.coef_)
-        if raw_imp is not None:
-            names = features[:len(raw_imp)]
-            fi = {k: round(float(v), 4) for k, v in zip(names, raw_imp)}
 
     if fi:
         sorted_fi = sorted(fi.items(), key=lambda item: abs(item[1]), reverse=True)[:3]
         reasons = []
         for feat, weight in sorted_fi:
-            val = input_df[feat].iloc[0] if feat in input_df.columns else "N/A"
-            reasons.append(f"{feat} = {val} (key driver, importance weight {weight:.3f})")
-        return reasons, why_skipped
+            val = input_df[feat].iloc[0] if feat in input_df.columns else "encoded segment"
+            reasons.append(f"{feat} = {val} (importance weight {weight:.4f})")
+        return reasons, engine_label
 
     cols = list(input_df.columns)[:3]
     reasons = [f"{c} = {input_df[c].iloc[0]} (primary input feature)" for c in cols]
-    return reasons, why_skipped
+    return reasons, engine_label
