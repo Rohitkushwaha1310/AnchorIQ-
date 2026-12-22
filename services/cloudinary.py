@@ -34,12 +34,14 @@ def _configure_cloudinary():
 
 def upload_chart_png(file_or_bytes: Any, run_id: str, title: str) -> dict:
     if os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST") or not _configure_cloudinary():
-        return {"secure_url": None, "public_id": None, "uploaded": False}
+        return {"secure_url": None, "public_id": None, "uploaded": False, "error": "Cloudinary not configured or disabled in test mode"}
 
     try:
         import cloudinary.uploader
 
         upload_target = io.BytesIO(file_or_bytes) if isinstance(file_or_bytes, bytes) else file_or_bytes
+        if hasattr(upload_target, "seek"):
+            upload_target.seek(0)
         result = cloudinary.uploader.upload(
             upload_target,
             folder=f"anchoriq/{run_id}",
@@ -51,14 +53,14 @@ def upload_chart_png(file_or_bytes: Any, run_id: str, title: str) -> dict:
             "public_id": result.get("public_id"),
             "uploaded": True,
         }
-    except Exception:
-        return {"secure_url": None, "public_id": None, "uploaded": False}
+    except Exception as exc:
+        return {"secure_url": None, "public_id": None, "uploaded": False, "error": str(exc)}
 
 
 def upload_private_file(file_or_bytes: Any, run_id: str, asset_name: str) -> dict:
     """Store sensitive run artifacts as authenticated Cloudinary raw assets."""
     if os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST") or not _configure_cloudinary():
-        return {"public_id": None, "uploaded": False}
+        return {"public_id": None, "uploaded": False, "error": "Cloudinary not configured or disabled in test mode"}
 
     try:
         import cloudinary.uploader
@@ -70,6 +72,8 @@ def upload_private_file(file_or_bytes: Any, run_id: str, asset_name: str) -> dic
         else:
             extension = os.path.splitext(stem)[1].lower()
             upload_target = io.BytesIO(file_or_bytes) if isinstance(file_or_bytes, bytes) else file_or_bytes
+            if hasattr(upload_target, "seek"):
+                upload_target.seek(0)
 
         if extension and not stem.lower().endswith(extension):
             stem = f"{stem}{extension}"
@@ -89,8 +93,8 @@ def upload_private_file(file_or_bytes: Any, run_id: str, asset_name: str) -> dic
             "format": result.get("format") or extension.lstrip("."),
             "uploaded": bool(result.get("public_id")),
         }
-    except Exception:
-        return {"public_id": None, "uploaded": False}
+    except Exception as exc:
+        return {"public_id": None, "uploaded": False, "error": str(exc)}
 
 
 def download_private_file(public_id: str, file_format: Optional[str] = None) -> bytes:
