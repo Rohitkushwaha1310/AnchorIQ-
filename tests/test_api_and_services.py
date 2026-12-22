@@ -355,3 +355,37 @@ def test_regression_does_not_call_r2_accuracy_and_uses_holdout():
     assert b"Accuracy:" not in pdf_bytes
 
 
+def test_row_cap_10000_warning_and_compressed_single_pipeline():
+    """Verify datasets >10,000 rows are stratified-sampled with a warning and compressed .pkl avoids duplicate pipeline."""
+    from services.predictor import load_model_bundle_from_bytes
+    import numpy as np
+
+    rng = np.random.RandomState(42)
+    n = 10500
+    f1 = rng.randn(n)
+    f2 = rng.randn(n)
+    probs = 1 / (1 + np.exp(-(1.5 * f1 - 0.8 * f2)))
+    y = (probs > 0.5).astype(int)
+    df_large = pd.DataFrame({
+        "Tenure": (f1 * 12 + 30).round(1),
+        "MonthlyCharges": (f2 * 20 + 65).round(2),
+        "Contract": np.where(y == 1, "Month-to-month", "Two year"),
+        "Churn": y,
+    })
+
+    res = auto_model(df_large, "Churn", analysis_type="churn", save_dir=None)
+    mc = res["model_card"]
+    assert mc["subsampled"] is True
+    assert res["train_samples"] + res["test_samples"] == 10000
+    assert any("10,000 rows" in w for w in mc["warnings"])
+
+    bundle_bytes = res["bundle_bytes"]
+    assert bundle_bytes is not None
+    assert len(bundle_bytes) < 10 * 1024 * 1024
+
+    loaded = load_model_bundle_from_bytes(bundle_bytes)
+    assert "pipeline" in loaded
+    assert "raw_pipeline" not in loaded
+
+
+

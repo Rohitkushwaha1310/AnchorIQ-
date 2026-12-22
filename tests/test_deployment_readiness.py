@@ -205,3 +205,39 @@ def test_async_job_polling_ownership_and_restart_recovery(small_normal_df):
     client.delete(f"/runs/{final_job['run_id']}")
     app.dependency_overrides.clear()
 
+
+def test_async_job_limit_429_and_token_cache_expiry(small_normal_df):
+    """Verify /analyze/async returns HTTP 429 when >=2 jobs are active and expired auth cache entries are pruned."""
+    import time
+    import app.main as app_main
+
+    now = time.time()
+    with app_main._AUTH_CACHE_LOCK:
+        app_main._AUTH_TOKEN_CACHE.clear()
+        app_main._AUTH_TOKEN_CACHE["expired_tok"] = ("user-old", now - 10.0)
+        app_main._AUTH_TOKEN_CACHE["valid_tok"] = ("user-new", now + 60.0)
+        app_main._prune_auth_token_cache(now)
+        assert "expired_tok" not in app_main._AUTH_TOKEN_CACHE
+        assert "valid_tok" in app_main._AUTH_TOKEN_CACHE
+        app_main._AUTH_TOKEN_CACHE.clear()
+
+    app.dependency_overrides[get_current_user] = lambda: "66666666-6666-6666-6666-666666666666"
+    client = TestClient(app)
+    csv_bytes = df_to_csv_bytes(small_normal_df)
+
+    with app_main._ASYNC_JOB_COUNTER_LOCK:
+        prev_count = app_main._ACTIVE_ASYNC_JOBS
+        app_main._ACTIVE_ASYNC_JOBS = 2
+    try:
+        resp_429 = client.post(
+            "/analyze/async",
+            files={"file": ("busy.csv", csv_bytes, "text/csv")},
+            data={"analysis_type": "churn"},
+        )
+        assert resp_429.status_code == 429
+    finally:
+        with app_main._ASYNC_JOB_COUNTER_LOCK:
+            app_main._ACTIVE_ASYNC_JOBS = prev_count
+        app.dependency_overrides.clear()
+
+

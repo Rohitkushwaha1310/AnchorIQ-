@@ -130,9 +130,23 @@ except Exception:
     pass
 
 _ANALYSIS_SEMAPHORE = threading.Semaphore(1)
+_ASYNC_JOB_COUNTER_LOCK = threading.Lock()
+_ACTIVE_ASYNC_JOBS = 0
+_MAX_PENDING_ASYNC_JOBS = 2
 
-
+_AUTH_CACHE_LOCK = threading.Lock()
 _AUTH_TOKEN_CACHE: Dict[str, tuple[str, float]] = {}
+
+
+def _prune_auth_token_cache(now: float) -> None:
+    """Remove expired entries and cap cache size to avoid unbounded memory growth."""
+    expired = [tok for tok, (_, exp) in _AUTH_TOKEN_CACHE.items() if exp <= now]
+    for tok in expired:
+        _AUTH_TOKEN_CACHE.pop(tok, None)
+    if len(_AUTH_TOKEN_CACHE) > 1000:
+        oldest = sorted(_AUTH_TOKEN_CACHE.items(), key=lambda item: item[1][1])[: len(_AUTH_TOKEN_CACHE) - 1000]
+        for tok, _ in oldest:
+            _AUTH_TOKEN_CACHE.pop(tok, None)
 
 
 def get_current_user(authorization: Optional[str] = Header(None)) -> str:
@@ -156,7 +170,9 @@ def get_current_user(authorization: Optional[str] = Header(None)) -> str:
         raise HTTPException(status_code=401, detail="Authentication token cannot be empty.")
 
     now = time.time()
-    cached = _AUTH_TOKEN_CACHE.get(token)
+    with _AUTH_CACHE_LOCK:
+        _prune_auth_token_cache(now)
+        cached = _AUTH_TOKEN_CACHE.get(token)
     if cached and cached[1] > now:
         return cached[0]
 
@@ -180,7 +196,9 @@ def get_current_user(authorization: Optional[str] = Header(None)) -> str:
         user_id = user_data.get("id")
         if not user_id:
             raise HTTPException(status_code=401, detail="Unable to retrieve user identifier.")
-        _AUTH_TOKEN_CACHE[token] = (str(user_id), now + 60.0)
+        with _AUTH_CACHE_LOCK:
+            _prune_auth_token_cache(now)
+            _AUTH_TOKEN_CACHE[token] = (str(user_id), now + 60.0)
         return str(user_id)
     except HTTPException:
         raise
@@ -570,11 +588,21 @@ def _run_analysis_pipeline(
     model_asset = {"uploaded": False}
     if bundle_bytes:
         model_asset = upload_private_file(bundle_bytes, session_id, f"model_{session_id}.pkl")
+        if not model_asset.get("uploaded") and not (os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST")):
+            reason = model_asset.get("error", "Cloudinary upload did not succeed")
+            warn_msg = f"Model upload warning: {reason}"
+            warnings_list.append(warn_msg)
+            logger.warning(warn_msg)
 
     csv_buf = io.BytesIO()
     cleaned_df.to_csv(csv_buf, index=False)
     csv_bytes = csv_buf.getvalue()
     dataset_asset = upload_private_file(csv_bytes, session_id, f"dataset_{session_id}.csv")
+    if not dataset_asset.get("uploaded") and not (os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST")):
+        reason = dataset_asset.get("error", "Cloudinary upload did not succeed")
+        warn_msg = f"Dataset upload warning: {reason}"
+        warnings_list.append(warn_msg)
+        logger.warning(warn_msg)
     _log_stage("asset uploads", time.perf_counter() - t_stage)
     gc.collect()
 
@@ -657,46 +685,52 @@ def _execute_analysis_job(
     notice: Optional[str],
 ) -> None:
     """Background worker that runs one analysis job at a time using a global semaphore."""
-    with _ANALYSIS_SEMAPHORE:
-        try:
-            update_job_record(job_id, status="running", stage="reading")
-            result = _run_analysis_pipeline(
-                df=df,
-                filename=filename,
-                analysis_type=analysis_type,
-                user_id=user_id,
-                inspection=inspection,
-                notice=notice,
-                on_stage=lambda s: update_job_record(job_id, status="running", stage=s),
-            )
-            update_job_record(job_id, status="done", stage="done", run_id=result["run_id"])
-        except Exception as exc:
-            logger.exception("Background analysis job %s failed", job_id)
-            update_job_record(job_id, status="failed", stage="failed", error=f"Analysis failed: {str(exc)}")
+    global _ACTIVE_ASYNC_JOBS
+    try:
+        with _ANALYSIS_SEMAPHORE:
+            try:
+                update_job_record(job_id, status="running", stage="reading")
+                result = _run_analysis_pipeline(
+                    df=df,
+                    filename=filename,
+                    analysis_type=analysis_type,
+                    user_id=user_id,
+                    inspection=inspection,
+                    notice=notice,
+                    on_stage=lambda s: update_job_record(job_id, status="running", stage=s),
+                )
+                update_job_record(job_id, status="done", stage="done", run_id=result["run_id"])
+            except Exception as exc:
+                logger.exception("Background analysis job %s failed", job_id)
+                update_job_record(job_id, status="failed", stage="failed", error=f"Analysis failed: {str(exc)}")
+    finally:
+        with _ASYNC_JOB_COUNTER_LOCK:
+            _ACTIVE_ASYNC_JOBS = max(0, _ACTIVE_ASYNC_JOBS - 1)
 
 
 @app.post("/analyze")
-async def analyze(
+def analyze(
     request: Request,
     file: UploadFile = File(...),
     analysis_type: str = Form("auto"),
     target_column: Optional[str] = Form(None),
     user_id: str = Depends(get_current_user),
 ):
-    """Run full automated analysis pipeline synchronously and return complete results."""
+    """Run full automated analysis pipeline synchronously under the shared single-job lock."""
     try:
-        content = await file.read()
+        content = file.file.read()
         filename = file.filename or "dataset.csv"
-        await file.close()
+        file.file.close()
         df, inspection, notice = _prepare_uploaded_dataframe(filename, content, analysis_type, target_column)
-        return _run_analysis_pipeline(
-            df=df,
-            filename=filename,
-            analysis_type=analysis_type,
-            user_id=user_id,
-            inspection=inspection,
-            notice=notice,
-        )
+        with _ANALYSIS_SEMAPHORE:
+            return _run_analysis_pipeline(
+                df=df,
+                filename=filename,
+                analysis_type=analysis_type,
+                user_id=user_id,
+                inspection=inspection,
+                notice=notice,
+            )
     except HTTPException:
         raise
     except Exception as e:
@@ -704,33 +738,47 @@ async def analyze(
 
 
 @app.post("/analyze/async", status_code=202)
-async def analyze_async(
+def analyze_async(
     request: Request,
     file: UploadFile = File(...),
     analysis_type: str = Form("auto"),
     target_column: Optional[str] = Form(None),
     user_id: str = Depends(get_current_user),
 ):
-    """Validate upload immediately and start full analysis in a background job (prevents gateway timeouts)."""
-    content = await file.read()
-    filename = file.filename or "dataset.csv"
-    await file.close()
+    """Validate upload immediately and start full analysis in a background job (HTTP 429 if >=2 active)."""
+    global _ACTIVE_ASYNC_JOBS
+    with _ASYNC_JOB_COUNTER_LOCK:
+        if _ACTIVE_ASYNC_JOBS >= _MAX_PENDING_ASYNC_JOBS:
+            raise HTTPException(
+                status_code=429,
+                detail="Server busy: 2 analysis jobs are already queued or running. Please wait and retry shortly.",
+            )
+        _ACTIVE_ASYNC_JOBS += 1
 
-    df, inspection, notice = _prepare_uploaded_dataframe(filename, content, analysis_type, target_column)
-    job_id = uuid.uuid4().hex
-    create_job_record(job_id=job_id, user_id=user_id, stage="queued")
+    try:
+        content = file.file.read()
+        filename = file.filename or "dataset.csv"
+        file.file.close()
 
-    worker = threading.Thread(
-        target=_execute_analysis_job,
-        args=(job_id, df, filename, analysis_type, user_id, inspection, notice),
-        daemon=True,
-    )
-    worker.start()
+        df, inspection, notice = _prepare_uploaded_dataframe(filename, content, analysis_type, target_column)
+        job_id = uuid.uuid4().hex
+        create_job_record(job_id=job_id, user_id=user_id, stage="queued")
 
-    return JSONResponse(
-        status_code=202,
-        content={"job_id": job_id, "status": "queued", "stage": "queued"},
-    )
+        worker = threading.Thread(
+            target=_execute_analysis_job,
+            args=(job_id, df, filename, analysis_type, user_id, inspection, notice),
+            daemon=True,
+        )
+        worker.start()
+
+        return JSONResponse(
+            status_code=202,
+            content={"job_id": job_id, "status": "queued", "stage": "queued"},
+        )
+    except Exception:
+        with _ASYNC_JOB_COUNTER_LOCK:
+            _ACTIVE_ASYNC_JOBS = max(0, _ACTIVE_ASYNC_JOBS - 1)
+        raise
 
 
 @app.get("/jobs/{job_id}")

@@ -215,7 +215,24 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
     numeric_cols = X.select_dtypes(include=[np.number]).columns.tolist()
     categorical_cols = [c for c in X.columns if c not in numeric_cols]
     schema = _schema_for(X, numeric_cols, categorical_cols)
+
+    max_model_rows = 10000
     subsampled = False
+    sampling_warnings = []
+    if len(X) > max_model_rows:
+        total_rows = len(X)
+        if is_classification and int(y.value_counts().min()) >= 2:
+            X, _, y, _ = train_test_split(X, y, train_size=max_model_rows, stratify=y, random_state=42)
+            sampling_warnings.append(
+                f"Dataset had {total_rows:,} rows; models were trained on a stratified sample of {max_model_rows:,} rows."
+            )
+        else:
+            X = X.sample(n=max_model_rows, random_state=42)
+            y = y.loc[X.index]
+            sampling_warnings.append(
+                f"Dataset had {total_rows:,} rows; models were trained on a random sample of {max_model_rows:,} rows."
+            )
+        subsampled = True
 
     stratify = y if is_classification and int(y.value_counts().min()) >= 2 else None
     try:
@@ -270,19 +287,19 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
                 cv_results["Decision Tree"] = {"error": f"Init failed: {exc}"}
         if "HistGradientBoosting" in ENABLED_MODELS:
             try:
-                candidates.append(("HistGradientBoosting", HistGradientBoostingClassifier(max_iter=60, class_weight="balanced", random_state=42)))
+                candidates.append(("HistGradientBoosting", HistGradientBoostingClassifier(max_iter=60, max_depth=6, class_weight="balanced", random_state=42)))
             except Exception as exc:
                 notes.append(f"HistGradientBoosting failed: Init failed: {exc}")
                 cv_results["HistGradientBoosting"] = {"error": f"Init failed: {exc}"}
         if "Random Forest" in ENABLED_MODELS:
             try:
-                candidates.append(("Random Forest", RandomForestClassifier(n_estimators=50, min_samples_leaf=2, class_weight="balanced", n_jobs=1, random_state=42)))
+                candidates.append(("Random Forest", RandomForestClassifier(n_estimators=50, max_depth=8, min_samples_leaf=2, class_weight="balanced", n_jobs=1, random_state=42)))
             except Exception as exc:
                 notes.append(f"Random Forest failed: Init failed: {exc}")
                 cv_results["Random Forest"] = {"error": f"Init failed: {exc}"}
         if "Extra Trees" in ENABLED_MODELS:
             try:
-                candidates.append(("Extra Trees", ExtraTreesClassifier(n_estimators=50, min_samples_leaf=2, class_weight="balanced", n_jobs=1, random_state=42)))
+                candidates.append(("Extra Trees", ExtraTreesClassifier(n_estimators=50, max_depth=8, min_samples_leaf=2, class_weight="balanced", n_jobs=1, random_state=42)))
             except Exception as exc:
                 notes.append(f"Extra Trees failed: Init failed: {exc}")
                 cv_results["Extra Trees"] = {"error": f"Init failed: {exc}"}
@@ -313,19 +330,19 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
                 cv_results["Decision Tree"] = {"error": f"Init failed: {exc}"}
         if "HistGradientBoosting" in ENABLED_MODELS:
             try:
-                candidates.append(("HistGradientBoosting", HistGradientBoostingRegressor(max_iter=60, random_state=42)))
+                candidates.append(("HistGradientBoosting", HistGradientBoostingRegressor(max_iter=60, max_depth=6, random_state=42)))
             except Exception as exc:
                 notes.append(f"HistGradientBoosting failed: Init failed: {exc}")
                 cv_results["HistGradientBoosting"] = {"error": f"Init failed: {exc}"}
         if "Random Forest" in ENABLED_MODELS:
             try:
-                candidates.append(("Random Forest", RandomForestRegressor(n_estimators=50, min_samples_leaf=2, n_jobs=1, random_state=42)))
+                candidates.append(("Random Forest", RandomForestRegressor(n_estimators=50, max_depth=8, min_samples_leaf=2, n_jobs=1, random_state=42)))
             except Exception as exc:
                 notes.append(f"Random Forest failed: Init failed: {exc}")
                 cv_results["Random Forest"] = {"error": f"Init failed: {exc}"}
         if "Extra Trees" in ENABLED_MODELS:
             try:
-                candidates.append(("Extra Trees", ExtraTreesRegressor(n_estimators=50, min_samples_leaf=2, n_jobs=1, random_state=42)))
+                candidates.append(("Extra Trees", ExtraTreesRegressor(n_estimators=50, max_depth=8, min_samples_leaf=2, n_jobs=1, random_state=42)))
             except Exception as exc:
                 notes.append(f"Extra Trees failed: Init failed: {exc}")
                 cv_results["Extra Trees"] = {"error": f"Init failed: {exc}"}
@@ -595,6 +612,8 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
     except Exception:
         pass
 
+    for warning_text in reversed(sampling_warnings):
+        notes.insert(0, warning_text)
     for warning_text in leakage_warnings:
         notes.insert(0, warning_text)
     model_card = {
@@ -611,22 +630,35 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
         "ensemble_details": ensemble_details,
         "brier_score": brier, "mae": mae,
         "time_used_seconds": round(time.monotonic() - started, 2),
-        "time_budget_seconds": None, "subsampled": False,
+        "time_budget_seconds": None, "subsampled": subsampled,
         "warnings": notes, "reliability_verdict": verdict,
     }
-    bundle = {
-        "pipeline": calibrated_pipe, "raw_pipeline": best_pipe,
+    serialized_bundle = {
+        "pipeline": calibrated_pipe,
         "features": list(X.columns), "numeric_cols": numeric_cols,
         "categorical_cols": categorical_cols, "target": target,
         "problem_type": problem_type, "threshold": threshold,
         "classes": classes, "analysis_type": analysis_type,
-        "schema": schema, "model_card": model_card,
+        "schema": schema, "feature_importance": importance,
+        "model_card": model_card,
     }
 
     import io
     bundle_buf = io.BytesIO()
-    joblib.dump(bundle, bundle_buf)
+    joblib.dump(serialized_bundle, bundle_buf, compress=3)
     bundle_bytes = bundle_buf.getvalue()
+    if len(bundle_bytes) > 10 * 1024 * 1024:
+        bundle_buf = io.BytesIO()
+        joblib.dump(serialized_bundle, bundle_buf, compress=6)
+        bundle_bytes = bundle_buf.getvalue()
+    if len(bundle_bytes) > 10 * 1024 * 1024:
+        notes.append(f"Compressed model size ({len(bundle_bytes) / (1024 * 1024):.1f} MB) exceeded 10 MB limit and was not stored.")
+        bundle_bytes = None
+
+    bundle = {
+        **serialized_bundle,
+        "raw_pipeline": best_pipe,
+    }
 
     model_path = None
     if save_dir:
