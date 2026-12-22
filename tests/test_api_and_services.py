@@ -315,3 +315,43 @@ def test_model_upgrade_pipeline_and_noise_verdict():
         if os.path.exists("models"):
             shutil.rmtree("models", ignore_errors=True)
 
+
+def test_regression_does_not_call_r2_accuracy_and_uses_holdout():
+    """Verify regression reports R2/MAE from untouched test split and never labels R2 as accuracy."""
+    from services.pdf_report import generate_pdf_report
+    import numpy as np
+
+    rng = np.random.RandomState(42)
+    n = 120
+    x1 = rng.randn(n)
+    x2 = rng.randn(n)
+    df_reg = pd.DataFrame({
+        "Spend": x1 * 100 + 500,
+        "Tenure": rng.randint(1, 48, n),
+        "Revenue": 3.5 * x1 + 1.2 * x2 + rng.normal(0, 0.4, n) + 100.0,
+    })
+
+    res = auto_model(df_reg, "Revenue", analysis_type="sales", save_dir=None)
+    assert res["problem_type"] == "regression"
+    assert res["accuracy"] is None
+    assert res["accuracy_score"] is None
+    assert res["r2"] is not None
+    assert res["mae"] is not None
+    assert res["train_samples"] + res["test_samples"] == n
+
+    pdf_bytes = generate_pdf_report(
+        {
+            "filename": "sales_reg.csv",
+            "analysis_type": "sales",
+            "problem_type": "regression",
+            "inspection": {"rows": n, "columns": 3, "target_column": "Revenue"},
+            "cleaning": {"original_shape": (n, 3), "cleaned_shape": (n, 3), "steps_applied": ["Clean"]},
+            "model_results": res,
+            "insights": "## Executive Summary\nTest regression report.",
+        },
+        output_path=None,
+    )
+    assert pdf_bytes.startswith(b"%PDF")
+    assert b"Accuracy:" not in pdf_bytes
+
+

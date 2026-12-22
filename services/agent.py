@@ -101,7 +101,8 @@ def make_analysis_snapshot(model_results: dict, inspection: dict | None, cleanin
         "reliability_verdict": card.get("reliability_verdict"), "why_it_won": card.get("why_it_won"),
         "feature_importance": mr.get("feature_importance") or {},
         "confusion_matrix": mr.get("confusion_matrix"), "threshold": mr.get("optimal_threshold"),
-        "brier_score": mr.get("brier_score"), "mae": mr.get("mae"), "accuracy": mr.get("accuracy"),
+        "brier_score": mr.get("brier_score"), "mae": mr.get("mae"),
+        "r2": mr.get("r2"), "accuracy": mr.get("accuracy"),
         "train_samples": mr.get("train_samples"), "test_samples": mr.get("test_samples"),
         "features_used": mr.get("features_used") or [], "classes": mr.get("classes"),
         "warnings": (card.get("warnings") or [])[:6], "leakage_warnings": mr.get("leakage_warnings") or [],
@@ -140,7 +141,7 @@ def _snapshot_items(run: dict) -> list[dict[str, str]]:
         items.append({"source": "Top drivers (feature importance)", "content": "; ".join(f"{k}: {v}" for k, v in list(snap["feature_importance"].items())[:10])})
     extras = []
     for label, key in (("Confusion matrix", "confusion_matrix"), ("Decision threshold", "threshold"), ("Brier score", "brier_score"),
-                       ("MAE", "mae"), ("Accuracy %", "accuracy"), ("Train rows", "train_samples"), ("Test rows", "test_samples")):
+                       ("R² score", "r2"), ("MAE", "mae"), ("Accuracy %", "accuracy"), ("Train rows", "train_samples"), ("Test rows", "test_samples")):
         if snap.get(key) not in (None, "", []):
             extras.append(f"{label}: {snap[key]}")
     if extras:

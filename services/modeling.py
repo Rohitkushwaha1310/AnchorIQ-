@@ -26,10 +26,10 @@ from sklearn.linear_model import ElasticNet, Lasso, LogisticRegression, Ridge
 from sklearn.metrics import (
     accuracy_score, average_precision_score, brier_score_loss,
     classification_report, confusion_matrix, mean_absolute_error,
-    roc_auc_score,
+    r2_score, roc_auc_score,
 )
 from sklearn.model_selection import (
-    KFold, StratifiedKFold, cross_val_score,
+    KFold, StratifiedKFold, cross_val_predict, cross_val_score,
     train_test_split,
 )
 from sklearn.pipeline import Pipeline
@@ -212,25 +212,32 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
         return {"error": "No valid predictor features available for training."}
 
     X = data[features].copy()
-    leakage_warnings = _detect_leakage(X, y, is_classification)
     numeric_cols = X.select_dtypes(include=[np.number]).columns.tolist()
     categorical_cols = [c for c in X.columns if c not in numeric_cols]
     schema = _schema_for(X, numeric_cols, categorical_cols)
     subsampled = False
 
+    stratify = y if is_classification and int(y.value_counts().min()) >= 2 else None
+    try:
+        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=stratify)
+    except Exception:
+        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+    leakage_warnings = _detect_leakage(X_train, y_train, is_classification)
+
     if is_classification:
-        minority = float(y.value_counts(normalize=True).min())
+        minority = float(y_train.value_counts(normalize=True).min())
         use_pr = minority < 0.20
         metric = "PR-AUC" if use_pr else "ROC-AUC"
         metric_reason = (f"Minority class is {minority:.1%}, below 20%; average precision emphasizes positive-class retrieval."
                         if use_pr else f"Minority class is {minority:.1%}; ROC-AUC is used because no binary class is below 20%." )
-        scoring = (partial(_minority_average_precision, positive_label=y.value_counts().idxmin())
+        scoring = (partial(_minority_average_precision, positive_label=y_train.value_counts().idxmin())
                if len(classes) == 2 else _macro_average_precision) if use_pr else (
             "roc_auc" if len(classes) == 2 else "roc_auc_ovr_weighted"
         )
         if use_pr and len(classes) > 2:
             metric_reason = f"Smallest class is {minority:.1%}, below 20%; macro one-vs-rest average precision is used for multiclass imbalance."
-        min_class = int(y.value_counts().min())
+        min_class = int(y_train.value_counts().min())
         folds = min(5, min_class)
         if folds < 2:
             return {"error": "At least two examples per class are required for stratified cross-validation."}
@@ -239,7 +246,7 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
     else:
         metric, scoring = "R2", "r2"
         metric_reason = "R2 measures explained variance for a continuous target; MAE is reported as a complementary error scale."
-        folds = min(5, max(2, len(y) // 3))
+        folds = min(5, max(2, len(y_train) // 3))
         cv = KFold(n_splits=folds, shuffle=True, random_state=42)
         baseline_estimator = DummyRegressor(strategy="mean")
 
@@ -324,7 +331,7 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
                 cv_results["Extra Trees"] = {"error": f"Init failed: {exc}"}
 
     baseline_pipe = Pipeline([("preprocessor", clone(preprocessor)), ("model", baseline_estimator)])
-    baseline_scores, baseline_error = _safe_score(baseline_pipe, X, y, cv, scoring)
+    baseline_scores, baseline_error = _safe_score(baseline_pipe, X_train, y_train, cv, scoring)
     baseline_mean = float(np.mean(baseline_scores)) if baseline_scores else (0.5 if is_classification and metric == "ROC-AUC" else (minority if is_classification else 0.0))
     cv_results["Baseline"] = {"mean": round(baseline_mean, 4), "std": round(float(np.std(baseline_scores)), 4) if baseline_scores else 0.0}
     if baseline_error:
@@ -336,7 +343,7 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
     def evaluate(name, estimator):
         nonlocal best_name, best_pipe, best_score
         pipe = Pipeline([("preprocessor", clone(preprocessor)), ("model", clone(estimator))])
-        scores, error = _safe_score(pipe, X, y, cv, scoring)
+        scores, error = _safe_score(pipe, X_train, y_train, cv, scoring)
         if error:
             cv_results[name] = {"error": error}
             notes.append(f"{name} evaluation failed: {error}")
@@ -385,7 +392,7 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
                 ("model", ensemble_model)
             ])
 
-            ens_scores, ens_error = _safe_score(ensemble_pipe, X, y, cv, scoring)
+            ens_scores, ens_error = _safe_score(ensemble_pipe, X_train, y_train, cv, scoring)
             if ens_error:
                 cv_results["Ensemble"] = {"error": ens_error}
                 ensemble_details = f"Ensemble evaluation failed: {ens_error}"
@@ -432,10 +439,11 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
 
     brier = None
     calibrated_pipe = best_pipe
+    threshold = 0.5
     try:
-        best_pipe.fit(X, y)
+        best_pipe.fit(X_train, y_train)
         if is_classification:
-            min_count = int(y.value_counts().min())
+            min_count = int(y_train.value_counts().min())
             cal_folds = min(3, min_count)
             if cal_folds >= 2:
                 try:
@@ -443,53 +451,83 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
                         calibrator = CalibratedClassifierCV(estimator=clone(best_pipe), cv=cal_folds, n_jobs=1)
                     except TypeError:
                         calibrator = CalibratedClassifierCV(base_estimator=clone(best_pipe), cv=cal_folds)
-                    calibrator.fit(X, y)
+                    calibrator.fit(X_train, y_train)
                     calibrated_pipe = calibrator
-                    probs = calibrated_pipe.predict_proba(X)
-                    if len(classes) == 2:
-                        brier = round(float(brier_score_loss(y, probs[:, 1])), 4)
-                    else:
-                        brier = round(float(np.mean([brier_score_loss((y == i).astype(int), probs[:, i]) for i in range(len(classes))])), 4)
                 except Exception as exc:
                     notes.append(f"Probability calibration failed; using the uncalibrated fitted pipeline ({exc}).")
+
+            if len(classes) == 2:
+                try:
+                    if cal_folds >= 2:
+                        train_probs_all = cross_val_predict(
+                            clone(best_pipe),
+                            X_train, y_train, cv=cal_folds, method="predict_proba", n_jobs=1,
+                        )
+                    else:
+                        train_probs_all = calibrated_pipe.predict_proba(X_train)
+                    train_pos_probs = train_probs_all[:, 1]
+                    train_costs = []
+                    for candidate_threshold in np.arange(0.1, 0.95, 0.05):
+                        decisions = (train_pos_probs >= candidate_threshold).astype(int)
+                        fn = int(np.sum((y_train == 1) & (decisions == 0)))
+                        fp = int(np.sum((y_train == 0) & (decisions == 1)))
+                        train_costs.append((fn * 500 + fp * 50, candidate_threshold))
+                    _, best_thr = min(train_costs, key=lambda item: item[0])
+                    threshold = round(float(best_thr), 2)
+                except Exception:
+                    threshold = 0.5
     except Exception as exc:
-        notes.append(f"Winner refit failed ({exc}); fitting the baseline instead.")
+        notes.append(f"Winner fit failed ({exc}); fitting the baseline instead.")
         best_name = "Baseline"
-        best_pipe = Pipeline([("preprocessor", clone(preprocessor)), ("model", clone(baseline_estimator))]).fit(X, y)
+        best_pipe = Pipeline([("preprocessor", clone(preprocessor)), ("model", clone(baseline_estimator))]).fit(X_train, y_train)
         calibrated_pipe = best_pipe
         best_score = baseline_mean
 
-    stratify = y if is_classification and int(y.value_counts().min()) >= 2 else None
     try:
-        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=stratify)
+        test_preds = calibrated_pipe.predict(X_test)
     except Exception:
-        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
-    try:
-        test_preds = best_pipe.predict(X_test)
-    except Exception:
-        test_preds = np.repeat(y_train.mode().iloc[0] if is_classification else y_train.mean(), len(y_test))
-    cm, report, threshold, min_cost = [], {}, 0.5, 0
+        try:
+            test_preds = best_pipe.predict(X_test)
+        except Exception:
+            test_preds = np.repeat(y_train.mode().iloc[0] if is_classification else y_train.mean(), len(y_test))
+
+    cm, report, min_cost = [], {}, 0
+    test_metric_score = None
     if is_classification:
         cm = confusion_matrix(y_test, test_preds).tolist()
         report = classification_report(y_test, test_preds, output_dict=True, zero_division=0)
         try:
             probs = calibrated_pipe.predict_proba(X_test)
-            positive_probs = probs[:, 1] if len(classes) == 2 else probs.max(axis=1)
             if len(classes) == 2:
-                costs = []
-                for candidate_threshold in np.arange(0.1, 0.95, 0.05):
-                    decisions = (positive_probs >= candidate_threshold).astype(int)
-                    fn = int(np.sum((y_test == 1) & (decisions == 0)))
-                    fp = int(np.sum((y_test == 0) & (decisions == 1)))
-                    costs.append((fn * 500 + fp * 50, candidate_threshold))
-                min_cost, threshold = min(costs, key=lambda item: item[0])
-                threshold = round(float(threshold), 2)
+                pos_probs = probs[:, 1]
+                brier = round(float(brier_score_loss(y_test, pos_probs)), 4)
+                decisions = (pos_probs >= threshold).astype(int)
+                fn = int(np.sum((y_test == 1) & (decisions == 0)))
+                fp = int(np.sum((y_test == 0) & (decisions == 1)))
+                min_cost = int(fn * 500 + fp * 50)
+                if len(np.unique(y_test)) >= 2:
+                    if metric == "PR-AUC":
+                        pos_lbl = y_train.value_counts().idxmin()
+                        test_metric_score = round(float(average_precision_score(np.asarray(y_test) == pos_lbl, probs[:, pos_lbl])), 4)
+                    else:
+                        test_metric_score = round(float(roc_auc_score(y_test, pos_probs)), 4)
+            else:
+                brier = round(float(np.mean([brier_score_loss((y_test == i).astype(int), probs[:, i]) for i in range(len(classes))])), 4)
+                if len(np.unique(y_test)) >= 2:
+                    truth_bin = label_binarize(y_test, classes=list(range(len(classes))))
+                    if metric == "PR-AUC":
+                        test_metric_score = round(float(average_precision_score(truth_bin, probs, average="macro")), 4)
+                    else:
+                        test_metric_score = round(float(roc_auc_score(y_test, probs, multi_class="ovr", average="weighted")), 4)
         except Exception:
             pass
     mae = None
+    test_r2 = None
     if not is_classification:
         try:
             mae = round(float(mean_absolute_error(y_test, test_preds)), 4)
+            test_r2 = round(float(r2_score(y_test, test_preds)), 4)
+            test_metric_score = test_r2
         except Exception:
             pass
 
@@ -518,7 +556,7 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
         try:
             dt_pipe_proto, _ = fitted_candidates["Decision Tree"]
             dt_pipe_fit = clone(dt_pipe_proto)
-            dt_pipe_fit.fit(X, y)
+            dt_pipe_fit.fit(X_train, y_train)
             prep_step = dt_pipe_fit.named_steps["preprocessor"]
             feature_names = [f.split("__", 1)[-1] for f in prep_step.get_feature_names_out()]
             dt_model_step = dt_pipe_fit.named_steps["model"]
@@ -565,7 +603,9 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
         "baseline": {"mean": round(baseline_mean, 4), "std": baseline_spread},
         "baseline_score": round(baseline_mean, 4), "metric": metric,
         "metric_reason": metric_reason, "winner": best_name,
-        "winning_score": round(float(best_score), 4), "why_it_won": why_won,
+        "winning_score": round(float(best_score), 4),
+        "test_score": test_metric_score,
+        "why_it_won": why_won,
         "decision_rules": decision_rules,
         "ensemble_kept": ensemble_kept,
         "ensemble_details": ensemble_details,
@@ -607,13 +647,16 @@ def auto_model(df: pd.DataFrame, target: str, analysis_type: str = "auto",
     dt_score = cv_results.get("Decision Tree", {}).get("mean", 0.0)
     et_score = cv_results.get("Extra Trees", {}).get("mean", 0.0)
     ens_score = cv_results.get("Ensemble", {}).get("mean", 0.0)
-    accuracy = round(float(accuracy_score(y_test, test_preds)) * 100, 2) if is_classification else round(float(best_score * 100), 2)
+    accuracy = round(float(accuracy_score(y_test, test_preds)) * 100, 2) if is_classification else None
+    final_auc = test_metric_score if (is_classification and test_metric_score is not None) else (round(float(best_score), 4) if is_classification else None)
+    final_r2 = test_r2 if (not is_classification and test_r2 is not None) else (round(float(best_score), 4) if not is_classification else None)
     return {
         "problem_type": problem_type, "best_model": best_name,
         "accuracy": accuracy, "accuracy_score": accuracy,
-        "auc": round(float(best_score), 4), "auc_score": round(float(best_score), 4),
-        "r2": round(float(best_score), 4) if not is_classification else None,
-        "r2_score": round(float(best_score), 4) if not is_classification else None,
+        "auc": final_auc, "auc_score": final_auc,
+        "r2": final_r2,
+        "r2_score": final_r2,
+        "test_score": test_metric_score,
         "lr_score": round(float(lr_score), 4) if isinstance(lr_score, (int, float)) else 0.0,
         "rf_score": round(float(rf_score), 4) if isinstance(rf_score, (int, float)) else 0.0,
         "hgb_score": round(float(hgb_score), 4) if isinstance(hgb_score, (int, float)) else 0.0,

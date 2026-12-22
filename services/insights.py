@@ -24,7 +24,7 @@ def generate_insights(inspection: dict,
     problem_type = model_results.get("problem_type", "Classification/Predictive Analysis")
     best_model = model_results.get("best_model", "Automated Benchmark Ensemble")
     score_metric = "AUC" if problem_type == "classification" else "R²"
-    score_val = model_results.get("auc") or model_results.get("r2") or model_results.get("accuracy", "N/A")
+    score_val = model_results.get("r2") if problem_type == "regression" else (model_results.get("auc") or model_results.get("accuracy", "N/A"))
 
     fi = feature_importance or model_results.get("feature_importance", {})
     top_5_features = list(fi.items())[:5]

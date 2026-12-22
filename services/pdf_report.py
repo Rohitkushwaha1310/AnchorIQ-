@@ -128,8 +128,13 @@ def generate_pdf_report(
         or summary.get("score")
         or "N/A"
     )
+    is_reg_report = (result.get("problem_type") or ml.get("problem_type") or snap.get("metric")) == "regression"
     acc_val = ml.get("accuracy") or snap.get("accuracy")
-    score_display = f"AUC/R²: {score_val}" + (f" | Accuracy: {acc_val}%" if acc_val is not None else "")
+    mae_val = ml.get("mae") or snap.get("mae")
+    if is_reg_report:
+        score_display = f"R² Score: {score_val}" + (f" | MAE: {mae_val}" if mae_val is not None else "")
+    else:
+        score_display = f"ROC-AUC: {score_val}" + (f" | Accuracy: {acc_val}%" if acc_val is not None else "")
 
     rows_cnt = insp.get("rows") or summary.get("rows") or 0
     cols_cnt = insp.get("columns") or len(card.get("schema") or {}) or 0
