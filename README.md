@@ -1,197 +1,144 @@
----
-title: AnchorIQ API
-emoji: ⚓
-colorFrom: green
-colorTo: gray
-sdk: docker
-app_port: 7860
----
-
 # ⚓ AnchorIQ
 
-**AnchorIQ** is an autonomous business intelligence and data analytics platform. It automatically ingests business data (CSV, Excel, JSON), validates and cleans it, performs exploratory data analysis (generating high-resolution charts), benchmarks multiple machine learning algorithms, tunes classification decision thresholds, and generates an executive AI business insights report alongside an exportable executive PDF report.
+**AnchorIQ** is an autonomous business intelligence and data analytics platform. It ingests business datasets (`CSV`, `Excel`, `JSON`), validates business relevance, cleans data in memory, generates automated exploratory data analysis (EDA) visualizations, benchmarks multiple scikit-learn models with leak-free holdout evaluation, produces AI executive insights and PDF reports, and supports real-time prediction, A/B testing, and grounded dataset Q&A.
 
 ---
 
-## 🌟 Features
+## 🌟 Implemented Features
 
-### Built & Functional (v2.0)
-- **Automated Inspection (`services/inspection.py`)**: Smart target detection (4 priority levels), column typing, missing values profiling, and duplicate analysis.
-- **Auto Data Cleaning (`services/cleaning.py`)**: Deduplication, string whitespace trimming, date/datetime coercion, and null imputation using medians (numeric) or modes (categorical).
-- **Automated Exploratory Data Analysis (`services/eda.py`)**: Generates 8 server-safe Matplotlib/Seaborn charts (Distributions, Correlation Matrix, Target Distribution, Categorical vs Target, Boxplots, Outliers, Missing Matrix, and Feature Importance).
-- **Multi-Model Machine Learning Engine (`services/modeling.py`)**:
-  - Automatically handles both classification and regression.
-  - Benchmarks Logistic Regression / Ridge, Random Forest, and XGBoost with standard scaling.
-  - Cross-validation with StratifiedKFold / KFold.
-  - Automated threshold cost-tuning for classification ($FN = \$500, FP = \$50$).
-  - Uploads trained pipelines to authenticated Cloudinary storage; local model files are retained only when cloud storage is unavailable.
-- **AI Executive Insights (`services/insights.py`)**:
-  - Generates strategic business analysis using Groq's free LLM tiers (`llama-3.1-8b-instant`, `llama-3.3-70b-versatile`).
-  - Seamlessly falls back to a deterministic rule-based business intelligence engine if no API key is provided or offline.
-- **Upload Safety & Validation (`app/main.py`)**: Allowed extensions check (`.csv`, `.xlsx`, `.xls`, `.json`) with HTTP 400 rejection and configurable upload size cap (default 20 MB via `MAX_UPLOAD_SIZE_MB`) with HTTP 413 rejection.
-- **Automated PDF Report Generation (`services/pdf_report.py`)**: Generates a downloadable C-suite ready PDF report via ReportLab.
-- **Manual Prediction Engine (`services/predictor.py`)**: Predicts outcomes and assesses risk for individual records using the saved session model.
-- **A/B Testing Analysis (`services/ab_testing.py`)**: Compares two cohorts via two-sample t-tests and relative uplift metrics.
-- **Interactive Web UI (`streamlit_app.py`)**: Complete Streamlit dashboard with KPI cards, charts viewer, interactive manual prediction form, and PDF export.
-
-### Planned Features
-- Polite rejection of non-business datasets (e.g., computer vision or NLP text files).
-- Interactive conversational AI data agent (chat with your dataset).
-- Advanced automated segmentation and cohort retention heatmaps.
+- **Upload Validation & Business Gate (`app/main.py`, `services/relevance.py`)**: Enforces allowed extensions (`.csv`, `.xlsx`, `.xls`, `.json` with HTTP `400`), configurable size cap (`MAX_UPLOAD_SIZE_MB`, default `20` MB with HTTP `413`), and business-relevance filtering (HTTP `422` for non-business datasets).
+- **Automated Inspection & Cleaning (`services/inspection.py`, `services/cleaning.py`)**: Priority-based target detection, duplicate removal, string trimming, numeric/datetime coercion, and median/mode imputation.
+- **Automated Exploratory Data Analysis (`services/eda.py`)**: Renders 5 in-memory Matplotlib/Seaborn charts (*Feature Distributions*, *Correlation Heatmap*, *Target Distribution*, *Categorical Impact*, *Numerical Box Plots*) plus a *Top Feature Drivers* chart, uploaded to Cloudinary (`warnings` surfaced if any upload fails).
+- **Leak-Free Scikit-Learn AutoML (`services/modeling.py`)**:
+  - Splits train/test (`80/20`) **before** any fitting; performs 5-fold cross-validation (`StratifiedKFold` / `KFold`), probability calibration, and classification cost-threshold tuning (`$500 FN / $50 FP`) strictly on training data, then reports untouched test-set metrics (ROC-AUC/PR-AUC & accuracy for classification; R² & MAE for regression).
+  - Evaluates `Logistic Regression`, `Decision Tree`, `HistGradientBoosting`, `Random Forest`, `Extra Trees` (classification) and `Ridge`, `ElasticNet`, `Lasso`, `Decision Tree`, `HistGradientBoosting`, `Random Forest`, `Extra Trees` (regression), plus a Top-3 soft-voting/averaging `Ensemble`.
+  - Memory-safe defaults for 512 MB hosts: caps modeling at `10,000` rows (stratified for classification) with a response warning, bounds tree depths, enforces `n_jobs=1`, and saves a single compressed pipeline (`joblib` `compress=3`, `< 10 MB`).
+- **Feature Importance Attribution (`services/explanations.py`, `services/predictor.py`)**: Generates the *Top Feature Drivers* visualization and top-3 decision drivers for single-row predictions.
+- **AI Insights & Grounded Assistant Chat (`services/insights.py`, `services/agent.py`)**: Uses Groq (`GROQ_MODEL`, default `openai/gpt-oss-120b`) with automatic rule-based fallback; grounds Q&A strictly in stored run facts, dataset/model tools, and prompt-injection defenses.
+- **Statistical A/B Testing & On-Demand PDF Reports (`services/ab_testing.py`, `services/pdf_report.py`)**: Runs two-sample hypothesis tests and streams ReportLab executive PDFs directly from memory.
+- **Async Background Jobs (`app/main.py`, `database/db.py`)**: `POST /analyze/async` returns `202` immediately (`429` if 2 jobs are already queued/running) and `GET /jobs/{job_id}` reports live stage progress under a shared single-job concurrency lock (`_ANALYSIS_SEMAPHORE`), preventing reverse-proxy HTTP timeouts.
+- **Interactive Web UI (`streamlit_app.py`)**: 9-tab Streamlit dashboard with Supabase Auth sign-in/sign-up, stage progress polling, benchmark cards, charts, PDF export, A/B testing, live prediction form, and assistant chat.
 
 ---
 
 ## 🏗️ Architecture
 
 ```text
-[ User / Browser / Streamlit ]
-              │
-              ▼  (HTTP Multipart Upload: CSV / Excel / JSON)
+[ Browser / Streamlit Community Cloud (streamlit_app.py) ]
+              │  Bearer <Supabase JWT>
+              ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│                    FastAPI Backend (app/main.py)               │
-│                                                                 │
-│   1. Upload Safeguards (Extension check + 20MB Size limit)      │
-│   2. Inspection (Type inference, target detection)              │
-│   3. Auto Clean (Deduplication, type fix, missing imputation)   │
-│   4. Auto EDA (8 charts saved to /charts/{session_id})          │
-│   5. Auto Model (Logistic/Ridge + Random Forest + XGBoost)      │
-│   6. AI Insights (Groq LLM with offline rule-based fallback)     │
-│   7. ReportLab PDF Export (/generate_report)                    │
+│             FastAPI Backend (app/main.py, --workers 1)        │
+│   GET /health  │  POST /analyze  │  POST /analyze/async (202)   │
+│   GET /jobs/{id}  │  GET/DELETE /runs/{id}  │  GET /report      │
+│   GET /predict/schema/{id}  │  POST /predict/{id}               │
+│   POST /ab_test  │  POST /chat/{id}                             │
 └─────────────────────────────────────────────────────────────────┘
-              │                           │
-              ▼                           ▼
-        [ Supabase ]                  [ Cloudinary ]
-        Runs, insights, predictions   Charts + private datasets/models/PDFs
-                    │
-                  SQLite/local emergency fallback
+         │                       │                        │
+         ▼                       ▼                        ▼
+   [ Supabase ]            [ Cloudinary ]             [ Groq ]
+   Auth + Postgres         Public EDA PNGs +          Insights &
+   (runs, charts, jobs)    Private .pkl / .csv        Grounded Chat
 ```
 
 ---
 
-## 🚀 Setup & Installation
+## 🚀 Local Setup
 
-### 1. Prerequisites
-- Python 3.10+
-- `pip` and virtual environment support
-
-### 2. Clone and Create Virtual Environment
-```bash
-# Clone the repository
-git clone https://github.com/Rohitkushwaha1310/AnchorIQ-.git
-cd AnchorIQ
-
-# Create and activate a clean virtual environment
-python -m venv .venv
-
-# On Windows:
-.venv\Scripts\activate
-
-# On Linux / macOS:
-source .venv/bin/activate
-```
-
-### 3. Install Dependencies
-Install dependencies from the UTF-8 `requirements.txt`:
-```bash
-pip install -r requirements.txt
-```
-
-### 4. Configure Environment Variables
-Copy `.env.example` to `.env`:
-```bash
-cp .env.example .env
-```
-Edit `.env` with your Supabase and Cloudinary credentials:
-```ini
-
-SUPABASE_DB_URL=postgresql://postgres.[project-ref]:[password]@[pooler-host]:6543/postgres?sslmode=require
-
-
-CLOUDINARY_CLOUD_NAME=your_cloud_name
-CLOUDINARY_API_KEY=your_api_key
-CLOUDINARY_API_SECRET=your_api_secret
-
-
-GROQ_API_KEY=your_key_here
-
-
-MAX_UPLOAD_SIZE_MB=20
-```
-> **Note**: Keep credentials only in `.env` or your deployment secret manager; never commit them. Supabase PostgreSQL is the primary database. If it is not configured or becomes unavailable, AnchorIQ switches to the emergency SQLite file configured by `ANCHORIQ_EMERGENCY_DB_PATH`; inspect `/health` for the active storage mode. Cloudinary stores charts publicly and datasets, model artifacts, and PDF reports as authenticated raw assets. If Cloudinary upload fails, those artifacts stay local as emergency fallback copies. Set `GROQ_API_KEY` blank to use rule-based insights.
-
-### Supabase schema setup
-Run the SQL in [database/schema.sql](database/schema.sql) in the Supabase SQL Editor before the first deployment. Configure Supabase Row Level Security and network access according to your deployment; the app connects through the PostgreSQL connection string and does not require the Supabase service-role key.
+1. **Prerequisites:** Python `3.10+` (`3.12` in Docker), Supabase project, Cloudinary account, optional Groq API key.
+2. **Install dependencies:**
+   ```bash
+   git clone https://github.com/Rohitkushwaha1310/AnchorIQ-.git
+   cd AnchorIQ
+   python -m venv .venv
+   # Windows: .venv\Scripts\activate
+   # Linux/macOS: source .venv/bin/activate
+   pip install -r requirements.txt
+   ```
+3. **Database setup:** Paste and run [database/schema.sql](database/schema.sql) in the Supabase SQL Editor.
+4. **Configure `.env`:** Copy [.env.example](.env.example) to `.env` and fill in your credentials (`SUPABASE_DB_URL` using Supabase's Session Pooler URI, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `CLOUDINARY_*`, optional `GROQ_API_KEY`).
+5. **Run Backend (single worker required for background jobs & memory safety):**
+   ```bash
+   uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+   ```
+6. **Run Streamlit UI:**
+   ```bash
+   streamlit run streamlit_app.py
+   ```
 
 ---
 
-## 🏃 Running the Application
+## ☁️ Cloud Deployment (Free Tier Ready)
 
-### Start the FastAPI Backend
+### 1. Backend on Google Cloud Run (Recommended for Longer Runs)
+Cloud Run builds directly from [Dockerfile](Dockerfile) (`python:3.12-slim`, listens on `${PORT:-7860}` with `--workers 1`) and allows up to a 900s request timeout:
 ```bash
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+gcloud run deploy anchoriq-api \
+  --source . \
+  --region us-central1 \
+  --allow-unauthenticated \
+  --memory 512Mi \
+  --cpu 1 \
+  --concurrency 1 \
+  --timeout 900 \
+  --min-instances 0
 ```
-> **Important for Production (Docker / Hugging Face Spaces):** Always run a **single worker (`--workers 1`)** so in-process background jobs (`POST /analyze/async` + `GET /jobs/{job_id}`) and the global concurrency semaphore share memory safely without multiplying RAM usage.
+Set your environment variables/secrets (`SUPABASE_DB_URL`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`, `GROQ_API_KEY`, `GROQ_MODEL`, `CORS_ORIGINS`) in Cloud Run.
 
-- API Base URL: `http://localhost:8000`
-- Interactive Swagger UI: `http://localhost:8000/docs`
+### 2. Backend on Render (512 MB Free Docker Web Service)
+1. Create a **New Web Service** connected to your GitHub repo with **Environment = Docker** (uses [Dockerfile](Dockerfile), which reads `$PORT` automatically and runs `--workers 1`).
+2. Add all required backend variables from [.env.example](.env.example) under **Environment**.
+3. Set `CORS_ORIGINS` to your Streamlit Community Cloud URL (e.g. `https://your-app.streamlit.app`).
+4. Note: Render Free has 512 MB RAM and sleeps after 15 minutes of inactivity; Streamlit's `POST /analyze/async` + `GET /jobs/{job_id}` polling avoids Render's HTTP proxy timeout and tolerates wake-up retries.
 
-### Deploy Backend on Hugging Face Spaces (Docker) + UI on Streamlit Community Cloud
-1. **Supabase**: Run [database/schema.sql](database/schema.sql) in the Supabase SQL Editor (creates `runs`, `charts`, `insights`, `chat_messages`, `predictions`, and `jobs`).
-2. **Hugging Face Space (Backend)**:
-   - Create a new Space selecting **Docker** SDK (`cpu-basic`, 16 GB RAM free).
-   - Push this repository (includes [Dockerfile](Dockerfile), [.dockerignore](.dockerignore), and the YAML header above with `app_port: 7860`).
-   - Add **Space Secrets / Variables**: `SUPABASE_DB_URL`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`, `GROQ_API_KEY`, `MAX_UPLOAD_SIZE_MB=20`, `CORS_ORIGINS=https://<your-app>.streamlit.app`.
-3. **Streamlit Community Cloud (Frontend)**:
-   - Deploy from the same GitHub repository with main file `streamlit_app.py`.
-   - Add **App Secrets**: `API_URL="https://<your-hf-username>-<your-space-name>.hf.space"`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `ANALYZE_TIMEOUT="900"`.
-
-### Start the Streamlit UI
-In a separate terminal window (with `.venv` activated):
-```bash
-streamlit run streamlit_app.py
-```
-- Streamlit UI: `http://localhost:8501`
+### 3. Frontend on Streamlit Community Cloud
+1. Deploy `streamlit_app.py` from your GitHub repository using [requirements.txt](requirements.txt) (UTF-8).
+2. Add **App Secrets**:
+   ```toml
+   API_URL = "https://your-backend-url"
+   SUPABASE_URL = "https://[project-ref].supabase.co"
+   SUPABASE_ANON_KEY = "your_anon_key"
+   ANALYZE_TIMEOUT = "900"
+   ```
 
 ---
 
-## 📡 API Reference Summary
+## 📡 API Reference
 
-| Method | Endpoint | Description | Status Codes |
+| Method | Endpoint | Description | Auth |
 |---|---|---|---|
-| `GET` | `/` | Root health probe for Docker / Hugging Face Spaces | `200` |
-| `GET` | `/health` | Healthcheck and API version | `200` |
-| `POST` | `/analyze` | Upload file (`csv`, `xlsx`, `xls`, `json`) and execute full BI pipeline synchronously | `200`, `400`, `413`, `422`, `500` |
-| `POST` | `/analyze/async` | Validate upload and start background analysis job (avoids 60s gateway timeouts) | `202`, `400`, `413`, `422` |
-| `GET` | `/jobs/{job_id}` | Poll background analysis job status, current stage, and `run_id` | `200`, `404` |
-| `POST` | `/generate_report` | Run pipeline and stream downloadable PDF report | `200` (PDF binary), `400`, `413`, `500` |
-| `POST` | `/predict` | Run manual single-row prediction against a session model | `200`, `404` (model not found), `500` |
-| `POST` | `/ab_test` | Run statistical two-sample t-test between group A and B | `200`, `400`, `500` |
-| `GET` | `/charts/{session_id}/{filename}` | Static file endpoint for generated charts | `200`, `404` |
+| `GET` | `/` | Root service health check | Public |
+| `GET` | `/health` | DB, Cloudinary, and Groq readiness flags | Public |
+| `POST` | `/analyze` | Synchronous full pipeline (shared 1-job lock) | Bearer JWT |
+| `POST` | `/analyze/async` | Queue background analysis job (`202`, `429` if 2 active) | Bearer JWT |
+| `GET` | `/jobs/{job_id}` | Poll background job status, stage, and `run_id` | Owner |
+| `GET` | `/runs` | List runs owned by authenticated user | Owner |
+| `GET` | `/runs/{run_id}` | Fetch saved run details, charts, and insights | Owner |
+| `DELETE` | `/runs/{run_id}` | Delete run and associated Cloudinary assets | Owner |
+| `GET` | `/runs/{run_id}/report` | Stream on-demand executive PDF report | Owner |
+| `GET` | `/predict/schema/{run_id}` | Fetch input validation schema for saved run | Owner |
+| `POST` | `/predict/{run_id}` | Run single-row prediction with top-3 drivers | Owner |
+| `POST` | `/ab_test` | Statistical two-sample hypothesis test | Owner |
+| `POST` | `/chat/{run_id}` | Evidence-grounded business Q&A assistant | Owner |
 
 ---
 
 ## 🧪 Testing
 
-AnchorIQ comes with a comprehensive pytest test suite validating all service modules, FastAPI endpoints, edge cases, and upload safeguards.
-
-Run all tests:
+Install dev dependencies and run the test suite (runs cleanly offline with `TESTING=1` using in-memory SQLite):
 ```bash
-pytest tests/test_api_and_services.py
+pip install -r requirements.txt -r requirements-dev.txt
+TESTING=1 pytest tests/ -v
 ```
-
-### Edge Cases Covered:
-1. Normal small CSV datasets.
-2. Datasets with missing values and duplicate rows.
-3. Empty files (properly rejected with HTTP 400).
-4. Single-column datasets (gracefully processed without server crashes).
-5. Targets with only a single unique class (returns a clear explanatory error).
-6. Small sample datasets (<30 rows).
-7. End-to-end full dataset regression testing on `telco_churn.csv`.
-8. Upload safeguards: rejection of disallowed file types (`.exe` with HTTP 400) and payloads exceeding the file limit (HTTP 413).
+On Windows PowerShell:
+```powershell
+$env:TESTING="1"; pytest tests/ -v
+```
+GitHub Actions CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) automatically runs all pytest tests and verifies the `docker build` on pushes and pull requests.
 
 ---
 
-## ⚠️ Limitations
-- **File Size**: Uploads exceeding 20 MB (configurable via `MAX_UPLOAD_SIZE_MB`) are rejected by design to prevent out-of-memory errors on free-tier deployments.
-- **Supervised ML Requirements**: Predictive modeling requires at least 15 valid sample rows and at least 2 distinct outcome classes in the target column.
-- **LLM Rate Limits**: Free Groq API keys operate under standard free-tier rate limits. When limits are exceeded or keys are absent, AnchorIQ falls back to deterministic rule-based insights without interruption.
+## ⚠️ Operational Limits
+- **Upload Size:** Files over `MAX_UPLOAD_SIZE_MB` (default `20` MB) are rejected with HTTP `413`.
+- **Modeling Row Cap:** Datasets exceeding `10,000` valid rows are stratified/randomly sampled to `10,000` rows for model training with a warning included in the response; full cleaned data is retained for EDA charts, A/B testing, and asset storage.
+- **Concurrency:** `/analyze/async` accepts up to `2` queued/running jobs (`HTTP 429` above that) and executes one analysis at a time to stay safely within 512 MB RAM.
