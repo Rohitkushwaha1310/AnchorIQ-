@@ -14,15 +14,19 @@ import pandas as pd
 import numpy as np
 from fastapi.testclient import TestClient
 
-from app.main import app
+from app.main import app, get_current_user
 
 
 @pytest.fixture
 def api_client():
-    """FastAPI TestClient fixture for invoking endpoints with authentication."""
+    """FastAPI TestClient fixture for invoking endpoints with test user override."""
+    app.dependency_overrides[get_current_user] = lambda: "00000000-0000-0000-0000-000000000001"
     client = TestClient(app)
     client.headers.update({"Authorization": "Bearer 00000000-0000-0000-0000-000000000001"})
-    return client
+    try:
+        yield client
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
 
 
 @pytest.fixture

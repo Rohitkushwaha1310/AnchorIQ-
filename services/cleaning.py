@@ -78,7 +78,7 @@ def auto_clean(df: pd.DataFrame) -> tuple:
 
 
 if __name__ == "__main__":
-    df = pd.read_csv("telco_churn.csv")
+    df = pd.read_csv("samples/telco_churn.csv")
     df_clean, report = auto_clean(df)
     print("=== CLEANING REPORT ===")
     print(f"Original shape : {report['original_shape']}")

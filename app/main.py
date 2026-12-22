@@ -5,10 +5,8 @@ from __future__ import annotations
 
 import gc
 import io
-import json
 import logging
 import os
-import re
 import sys
 import tempfile
 import threading
@@ -71,8 +69,6 @@ from services.agent import ask_business_question, make_analysis_snapshot
 from services.cleaning import auto_clean
 from services.cloudinary import (
     cloudinary_configured,
-    delete_cloudinary_image,
-    delete_private_file,
     download_private_file,
     upload_chart_png,
     upload_private_file,
@@ -151,17 +147,9 @@ def _prune_auth_token_cache(now: float) -> None:
 
 def get_current_user(authorization: Optional[str] = Header(None)) -> str:
     """Validate Bearer token against Supabase Auth REST API and return the authenticated user UUID.
-    Caches verified tokens in memory for 60 seconds to minimize external API calls.
+    Caches verified tokens in memory for 60 seconds and prunes expired entries.
     Raises HTTP 401 if token is missing, expired, or invalid.
     """
-    if os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST"):
-        if not authorization or not authorization.startswith("Bearer "):
-            raise HTTPException(status_code=401, detail="Missing or invalid authentication token.")
-        token = authorization[7:].strip()
-        if not token:
-            raise HTTPException(status_code=401, detail="Authentication token cannot be empty.")
-        return token if ("-" in token and len(token) >= 8) else "00000000-0000-0000-0000-000000000001"
-
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing or invalid authentication token.")
 
@@ -267,11 +255,6 @@ def _validate_filename_and_size(filename: str, content: bytes) -> None:
         )
 
 
-def _validate_uploaded_file(file: UploadFile, content: bytes) -> None:
-    """Validate file extension (HTTP 400) and max file size (HTTP 413)."""
-    _validate_filename_and_size(file.filename or "", content)
-
-
 def _parse_uploaded_bytes(filename: str, content: bytes) -> pd.DataFrame:
     """Parse uploaded file bytes into a DataFrame after validating extension and size."""
     _validate_filename_and_size(filename, content)
@@ -292,11 +275,6 @@ def _parse_uploaded_bytes(filename: str, content: bytes) -> pd.DataFrame:
         raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to parse file: {str(e)}")
-
-
-def _parse_uploaded_file(file: UploadFile, content: bytes) -> pd.DataFrame:
-    """Parse uploaded file bytes into a DataFrame after validating extension and size."""
-    return _parse_uploaded_bytes(file.filename or "", content)
 
 
 def _build_fact_card(title: str, df: pd.DataFrame, target: Optional[str] = None) -> dict:
@@ -521,7 +499,7 @@ def _run_analysis_pipeline(
             sec_url = uploaded.get("secure_url")
             chart_ref = sec_url or f"charts/{session_id}/{title.replace(' ', '_').lower()}.png"
             chart_urls.append(chart_ref)
-            if not sec_url and not (os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST")):
+            if not sec_url:
                 reason = uploaded.get("error", "Failed to upload after 3 retries")
                 warning_msg = f"{title}: {reason}"
                 warnings_list.append(warning_msg)
@@ -542,7 +520,7 @@ def _run_analysis_pipeline(
         driver_sec_url = uploaded_drivers.get("secure_url")
         driver_ref = driver_sec_url or f"charts/{session_id}/top_feature_drivers.png"
         chart_urls.append(driver_ref)
-        if not driver_sec_url and not (os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST")):
+        if not driver_sec_url:
             reason = uploaded_drivers.get("error", "Failed to upload after 3 retries")
             warning_msg = f"Top Feature Drivers: {reason}"
             warnings_list.append(warning_msg)
@@ -588,7 +566,7 @@ def _run_analysis_pipeline(
     model_asset = {"uploaded": False}
     if bundle_bytes:
         model_asset = upload_private_file(bundle_bytes, session_id, f"model_{session_id}.pkl")
-        if not model_asset.get("uploaded") and not (os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST")):
+        if not model_asset.get("uploaded"):
             reason = model_asset.get("error", "Cloudinary upload did not succeed")
             warn_msg = f"Model upload warning: {reason}"
             warnings_list.append(warn_msg)
@@ -598,7 +576,7 @@ def _run_analysis_pipeline(
     cleaned_df.to_csv(csv_buf, index=False)
     csv_bytes = csv_buf.getvalue()
     dataset_asset = upload_private_file(csv_bytes, session_id, f"dataset_{session_id}.csv")
-    if not dataset_asset.get("uploaded") and not (os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST")):
+    if not dataset_asset.get("uploaded"):
         reason = dataset_asset.get("error", "Cloudinary upload did not succeed")
         warn_msg = f"Dataset upload warning: {reason}"
         warnings_list.append(warn_msg)
@@ -854,32 +832,17 @@ def stream_run_report(run_id: int, user_id: Any = Depends(get_current_user)):
 def get_predict_schema(run_id: str, user_id: Any = Depends(get_current_user)):
     """Return feature input schema for the run's saved model."""
     uid = user_id if isinstance(user_id, str) else "00000000-0000-0000-0000-000000000001"
-    run = None
-    try:
-        run = get_user_run_or_404(run_id, uid)
-    except HTTPException:
-        if not (os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST")):
-            raise
+    run = get_user_run_or_404(run_id, uid)
 
-    if run:
-        schema = (run.get("model_card") or {}).get("schema")
-        if schema:
-            return schema
+    schema = (run.get("model_card") or {}).get("schema")
+    if schema:
+        return schema
 
-        model_asset = (run.get("model_card") or {}).get("model_asset") or {}
-        if model_asset.get("public_id"):
-            try:
-                artifact = download_private_file(model_asset["public_id"], model_asset.get("format") or "pkl")
-                bundle = load_model_bundle_from_bytes(artifact)
-                if bundle.get("schema"):
-                    return bundle["schema"]
-            except Exception:
-                pass
-
-    if os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST"):
-        from services.predictor import load_model_bundle
+    model_asset = (run.get("model_card") or {}).get("model_asset") or {}
+    if model_asset.get("public_id"):
         try:
-            bundle = load_model_bundle(run_id, models_dir="models")
+            artifact = download_private_file(model_asset["public_id"], model_asset.get("format") or "pkl")
+            bundle = load_model_bundle_from_bytes(artifact)
             if bundle.get("schema"):
                 return bundle["schema"]
         except Exception:
@@ -896,35 +859,19 @@ def predict_with_schema(run_id: str, payload: Dict[str, Any], user_id: Any = Dep
     if not isinstance(inputs, dict) or not inputs:
         raise HTTPException(status_code=400, detail="Prediction payload must be a non-empty JSON object.")
 
-    run = None
-    try:
-        run = get_user_run_or_404(run_id, uid)
-    except HTTPException:
-        if not (os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST")):
-            raise
-
-    schema = (run.get("model_card") or {}).get("schema") if run else None
+    run = get_user_run_or_404(run_id, uid)
+    schema = (run.get("model_card") or {}).get("schema")
     bundle = None
 
-    if run:
-        model_asset = (run.get("model_card") or {}).get("model_asset") or {}
-        if model_asset.get("public_id"):
-            try:
-                artifact = download_private_file(model_asset["public_id"], model_asset.get("format") or "pkl")
-                bundle = load_model_bundle_from_bytes(artifact)
-                if not schema:
-                    schema = bundle.get("schema")
-            except Exception as exc:
-                raise HTTPException(status_code=500, detail=f"Failed to load remote model: {exc}")
-
-    if not bundle and (os.getenv("TESTING") or os.getenv("PYTEST_CURRENT_TEST")):
-        from services.predictor import load_model_bundle
+    model_asset = (run.get("model_card") or {}).get("model_asset") or {}
+    if model_asset.get("public_id"):
         try:
-            bundle = load_model_bundle(run_id, models_dir="models")
+            artifact = download_private_file(model_asset["public_id"], model_asset.get("format") or "pkl")
+            bundle = load_model_bundle_from_bytes(artifact)
             if not schema:
                 schema = bundle.get("schema")
-        except Exception:
-            pass
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to load remote model: {exc}")
 
     if schema:
         try:
@@ -934,7 +881,7 @@ def predict_with_schema(run_id: str, payload: Dict[str, Any], user_id: Any = Dep
 
     try:
         result = predict_single(
-            session_id=run["id"] if run else run_id,
+            session_id=run["id"],
             input_data=inputs,
             bundle=bundle,
         )
@@ -945,12 +892,11 @@ def predict_with_schema(run_id: str, payload: Dict[str, Any], user_id: Any = Dep
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Prediction failed: {str(e)}")
 
-    if run:
-        try:
-            pred_id = save_prediction_record(run_id=run["id"], inputs=inputs, output=result)
-            result["prediction_id"] = pred_id
-        except Exception:
-            pass
+    try:
+        pred_id = save_prediction_record(run_id=run["id"], inputs=inputs, output=result)
+        result["prediction_id"] = pred_id
+    except Exception:
+        pass
 
     return result
 

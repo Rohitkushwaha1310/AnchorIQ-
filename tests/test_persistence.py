@@ -43,6 +43,7 @@ def test_run_is_saved_with_charts_and_insights(monkeypatch):
         }
     )
 
+    app_module.app.dependency_overrides[app_module.get_current_user] = lambda: "00000000-0000-0000-0000-000000000001"
     client = TestClient(app_module.app)
     client.headers.update({"Authorization": "Bearer 00000000-0000-0000-0000-000000000001"})
     response = client.post(
@@ -76,6 +77,7 @@ def test_delete_removes_everything(monkeypatch):
         "Churn": ["Yes", "No", "No", "Yes"],
     })
 
+    app_module.app.dependency_overrides[app_module.get_current_user] = lambda: "00000000-0000-0000-0000-000000000001"
     client = TestClient(app_module.app)
     client.headers.update({"Authorization": "Bearer 00000000-0000-0000-0000-000000000001"})
     response = client.post(
@@ -98,6 +100,7 @@ def test_local_only_mode_works_without_keys(monkeypatch):
     app_module, db_module = _reload_app(monkeypatch, cloudinary_enabled=False)
 
     assert db_module.get_database_url().startswith("sqlite")
+    app_module.app.dependency_overrides[app_module.get_current_user] = lambda: "00000000-0000-0000-0000-000000000001"
     client = TestClient(app_module.app)
     client.headers.update({"Authorization": "Bearer 00000000-0000-0000-0000-000000000001"})
 

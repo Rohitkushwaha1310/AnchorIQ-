@@ -20,7 +20,8 @@ from fastapi import HTTPException
 
 from services.ab_testing import run_ab_test
 from services.modeling import auto_model
-from app.main import get_predict_schema, predict_with_schema, ab_test, ABTestPayload
+from database.db import save_run_record
+import app.main as app_main
 
 
 def test_ab_test_synthetic_known_difference_and_no_difference():
@@ -75,76 +76,80 @@ def test_ab_test_synthetic_known_difference_and_no_difference():
     assert "observational data does not prove causation" in res_superstore["notes"][0].lower()
 
 
-def test_invalid_prediction_inputs_rejected(tmp_path):
+def test_invalid_prediction_inputs_rejected(api_client, monkeypatch):
     df_train = pd.DataFrame({
         "tenure": [6, 12, 24, 36, 48, 60, 72] * 6,
         "MonthlyCharges": [25.0, 45.0, 65.0, 85.0, 105.0, 50.0, 70.0] * 6,
         "Contract": ["Month-to-month", "One year", "Two year"] * 14,
         "Churn": ["Yes", "No", "No", "No", "Yes", "No", "No"] * 6
     })
-    models_dir = "models"
-    os.makedirs(models_dir, exist_ok=True)
-    session_id = "test_val_run"
-    auto_model(df_train, target="Churn", save_dir=models_dir, session_id=session_id)
+    res = auto_model(df_train, target="Churn", save_dir=None, session_id="test_val_run")
+    bundle_bytes = res["bundle_bytes"]
+    run_id = save_run_record(
+        user_id="00000000-0000-0000-0000-000000000001",
+        filename="val_test.csv",
+        target="Churn",
+        problem_type="classification",
+        model_card={
+            "schema": res["schema"],
+            "model_asset": {"uploaded": True, "public_id": "val_test_pkl", "format": "pkl"},
+            "model_results": {"best_model": res["best_model"]},
+        },
+    )
+    monkeypatch.setattr(app_main, "download_private_file", lambda pid, fmt="pkl": bundle_bytes)
 
-    schema = get_predict_schema(session_id)
+    schema_resp = api_client.get(f"/predict/schema/{run_id}")
+    assert schema_resp.status_code == 200
+    schema = schema_resp.json()
     assert "columns" in schema
 
-    with pytest.raises(HTTPException) as exc_missing:
-        predict_with_schema(session_id, {"tenure": 12, "MonthlyCharges": 50.0})
-    assert exc_missing.value.status_code == 400
-    assert "missing" in exc_missing.value.detail.lower()
+    resp_missing = api_client.post(f"/predict/{run_id}", json={"tenure": 12, "MonthlyCharges": 50.0})
+    assert resp_missing.status_code == 400
+    assert "missing" in resp_missing.json()["detail"].lower()
 
-    with pytest.raises(HTTPException) as exc_cat:
-        predict_with_schema(session_id, {
-            "tenure": 12,
-            "MonthlyCharges": 50.0,
-            "Contract": "Centennial Plan"
-        })
-    assert exc_cat.value.status_code == 400
-    assert "unknown category" in exc_cat.value.detail.lower()
+    resp_cat = api_client.post(f"/predict/{run_id}", json={
+        "tenure": 12,
+        "MonthlyCharges": 50.0,
+        "Contract": "Centennial Plan"
+    })
+    assert resp_cat.status_code == 400
+    assert "unknown category" in resp_cat.json()["detail"].lower()
 
-    with pytest.raises(HTTPException) as exc_max:
-        predict_with_schema(session_id, {
-            "tenure": 500,
-            "MonthlyCharges": 50.0,
-            "Contract": "Month-to-month"
-        })
-    assert exc_max.value.status_code == 400
-    assert "out of range" in exc_max.value.detail.lower()
+    resp_max = api_client.post(f"/predict/{run_id}", json={
+        "tenure": 500,
+        "MonthlyCharges": 50.0,
+        "Contract": "Month-to-month"
+    })
+    assert resp_max.status_code == 400
+    assert "out of range" in resp_max.json()["detail"].lower()
 
-    with pytest.raises(HTTPException) as exc_min:
-        predict_with_schema(session_id, {
-            "tenure": 12,
-            "MonthlyCharges": -100.0,
-            "Contract": "Month-to-month"
-        })
-    assert exc_min.value.status_code == 400
-    assert "out of range" in exc_min.value.detail.lower()
+    resp_min = api_client.post(f"/predict/{run_id}", json={
+        "tenure": 12,
+        "MonthlyCharges": -100.0,
+        "Contract": "Month-to-month"
+    })
+    assert resp_min.status_code == 400
+    assert "out of range" in resp_min.json()["detail"].lower()
 
 
-def test_prediction_works_for_telco_and_other_dataset():
-    telco_path = "telco_churn.csv"
-    assert os.path.exists(telco_path), "telco_churn.csv must exist in workspace"
+def test_prediction_works_for_telco_and_other_dataset(api_client, monkeypatch):
+    telco_path = "samples/telco_churn.csv"
+    assert os.path.exists(telco_path), "samples/telco_churn.csv must exist in workspace"
 
     df_telco = pd.read_csv(telco_path).dropna().head(150)
-    telco_session = "test_telco_run"
-    res_telco = auto_model(df_telco, target="Churn", save_dir="models", session_id=telco_session)
+    res_telco = auto_model(df_telco, target="Churn", save_dir=None, session_id="test_telco_run")
     assert "best_model" in res_telco
-
-    telco_schema = get_predict_schema(telco_session)
-    assert telco_schema is not None
-
-    feature_cols = [c for c in df_telco.columns if c != "Churn" and c in (telco_schema.get("columns") or telco_schema)]
-    valid_telco_input = {col: df_telco.iloc[0][col] for col in feature_cols}
-
-    pred_telco = predict_with_schema(telco_session, valid_telco_input)
-    assert "prediction" in pred_telco
-    assert "calibrated_probability" in pred_telco
-    assert 0.0 <= pred_telco["calibrated_probability"] <= 1.0
-    assert pred_telco["risk_label"] in ["Low", "Medium", "High"]
-    assert "reasons" in pred_telco
-    assert 1 <= len(pred_telco["reasons"]) <= 3
+    telco_run_id = save_run_record(
+        user_id="00000000-0000-0000-0000-000000000001",
+        filename="telco_churn.csv",
+        target="Churn",
+        problem_type="classification",
+        model_card={
+            "schema": res_telco["schema"],
+            "model_asset": {"uploaded": True, "public_id": "telco_pkl", "format": "pkl"},
+            "model_results": {"best_model": res_telco["best_model"]},
+        },
+    )
 
     rng = np.random.RandomState(123)
     n_store = 150
@@ -156,26 +161,54 @@ def test_prediction_works_for_telco_and_other_dataset():
         "Region": rng.choice(["East", "West", "Central", "South"], n_store),
         "HighProfit": rng.choice(["Yes", "No"], n_store, p=[0.45, 0.55]),
     })
-
-    superstore_session = "test_superstore_run"
-    res_store = auto_model(df_superstore, target="HighProfit", save_dir="models", session_id=superstore_session)
+    res_store = auto_model(df_superstore, target="HighProfit", save_dir=None, session_id="test_superstore_run")
     assert "best_model" in res_store
+    store_run_id = save_run_record(
+        user_id="00000000-0000-0000-0000-000000000001",
+        filename="superstore.csv",
+        target="HighProfit",
+        problem_type="classification",
+        model_card={
+            "schema": res_store["schema"],
+            "model_asset": {"uploaded": True, "public_id": "store_pkl", "format": "pkl"},
+            "model_results": {"best_model": res_store["best_model"]},
+        },
+    )
 
-    store_schema = get_predict_schema(superstore_session)
-    assert store_schema is not None
+    bundles = {"telco_pkl": res_telco["bundle_bytes"], "store_pkl": res_store["bundle_bytes"]}
+    monkeypatch.setattr(app_main, "download_private_file", lambda pid, fmt="pkl": bundles[pid])
+
+    telco_schema_resp = api_client.get(f"/predict/schema/{telco_run_id}")
+    assert telco_schema_resp.status_code == 200
+    telco_schema = telco_schema_resp.json()
+
+    feature_cols = [c for c in df_telco.columns if c != "Churn" and c in (telco_schema.get("columns") or telco_schema)]
+    valid_telco_input = {col: (df_telco.iloc[0][col].item() if hasattr(df_telco.iloc[0][col], "item") else df_telco.iloc[0][col]) for col in feature_cols}
+
+    pred_telco_resp = api_client.post(f"/predict/{telco_run_id}", json=valid_telco_input)
+    assert pred_telco_resp.status_code == 200, pred_telco_resp.text
+    pred_telco = pred_telco_resp.json()
+    assert "prediction" in pred_telco
+    assert "calibrated_probability" in pred_telco
+    assert 0.0 <= pred_telco["calibrated_probability"] <= 1.0
+    assert pred_telco["risk_label"] in ["Low", "Medium", "High"]
+    assert "reasons" in pred_telco
+    assert 1 <= len(pred_telco["reasons"]) <= 3
+
+    store_schema_resp = api_client.get(f"/predict/schema/{store_run_id}")
+    assert store_schema_resp.status_code == 200
+    store_schema = store_schema_resp.json()
 
     feature_cols_store = [c for c in df_superstore.columns if c != "HighProfit" and c in (store_schema.get("columns") or store_schema)]
-    valid_store_input = {col: df_superstore.iloc[0][col] for col in feature_cols_store}
+    valid_store_input = {col: (df_superstore.iloc[0][col].item() if hasattr(df_superstore.iloc[0][col], "item") else df_superstore.iloc[0][col]) for col in feature_cols_store}
 
-    pred_store = predict_with_schema(superstore_session, valid_store_input)
+    pred_store_resp = api_client.post(f"/predict/{store_run_id}", json=valid_store_input)
+    assert pred_store_resp.status_code == 200, pred_store_resp.text
+    pred_store = pred_store_resp.json()
     assert "prediction" in pred_store
     assert "calibrated_probability" in pred_store
     assert 0.0 <= pred_store["calibrated_probability"] <= 1.0
     assert pred_store["risk_label"] in ["Low", "Medium", "High"]
     assert "reasons" in pred_store
     assert 1 <= len(pred_store["reasons"]) <= 3
-
-    import shutil
-    if os.path.exists("models"):
-        shutil.rmtree("models", ignore_errors=True)
 

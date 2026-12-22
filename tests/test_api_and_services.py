@@ -137,10 +137,10 @@ def test_fewer_than_30_rows_api(api_client, fewer_than_30_rows_df):
 
 
 def test_telco_churn_end_to_end(api_client):
-    """Verify existing endpoint response shape and full workflow on telco_churn.csv."""
-    telco_path = "telco_churn.csv"
+    """Verify existing endpoint response shape and full workflow on samples/telco_churn.csv."""
+    telco_path = "samples/telco_churn.csv"
     if not os.path.exists(telco_path):
-        pytest.skip("telco_churn.csv not found in working directory")
+        pytest.skip("samples/telco_churn.csv not found in working directory")
 
     with open(telco_path, "rb") as f:
         content = f.read()
@@ -178,9 +178,9 @@ def test_telco_churn_end_to_end(api_client):
 
 def test_telco_all_enabled_models_and_all_charts(api_client):
     """Verify that every enabled model is trained without skipping and all charts are generated for Telco."""
-    telco_path = "telco_churn.csv"
+    telco_path = "samples/telco_churn.csv"
     if not os.path.exists(telco_path):
-        pytest.skip("telco_churn.csv not found in working directory")
+        pytest.skip("samples/telco_churn.csv not found in working directory")
 
     with open(telco_path, "rb") as f:
         content = f.read()
@@ -242,7 +242,7 @@ def test_upload_safeguards_file_too_large(api_client, monkeypatch):
 
 def test_business_gate_acceptance(api_client):
     """Verify telco_churn and Superstore-style data are accepted, while iris and weather datasets are declined (422)."""
-    with open("telco_churn.csv", "rb") as f:
+    with open("samples/telco_churn.csv", "rb") as f:
         resp_telco = api_client.post("/analyze", files={"file": ("telco_churn.csv", f.read(), "text/csv")})
     assert resp_telco.status_code == 200
 
