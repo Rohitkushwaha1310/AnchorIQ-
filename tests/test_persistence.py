@@ -8,7 +8,7 @@ from tests.conftest import df_to_csv_bytes
 
 
 def _reload_app(monkeypatch, database_url="sqlite:///./test_persistence.sqlite", cloudinary_enabled=True):
-    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setenv("SUPABASE_DB_URL", database_url)
     if cloudinary_enabled:
         monkeypatch.setenv("CLOUDINARY_CLOUD_NAME", "demo")
         monkeypatch.setenv("CLOUDINARY_API_KEY", "demo-key")

@@ -33,11 +33,7 @@ def get_database_url() -> str:
     if os.getenv("PYTEST_CURRENT_TEST") or os.getenv("TESTING"):
         return "sqlite:///:memory:"
 
-    database_url = (
-        os.getenv("SUPABASE_DB_URL", "").strip()
-        or os.getenv("SUPABASE_DATABASE_URL", "").strip()
-        or os.getenv("DATABASE_URL", "").strip()
-    )
+    database_url = os.getenv("SUPABASE_DB_URL", "").strip()
     if not database_url:
         raise RuntimeError("Missing required SUPABASE_DB_URL environment variable for database connection.")
 
@@ -62,7 +58,7 @@ class Run(Base):
     __tablename__ = "runs"
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
-    user_id = Column(String, nullable=True, index=True)
+    user_id = Column(String(64), nullable=True, index=True)
     filename = Column(String, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     target = Column(String, nullable=True)
@@ -132,8 +128,8 @@ class Job(Base):
     __tablename__ = "jobs"
 
     id = Column(String, primary_key=True, index=True)
-    user_id = Column(String, nullable=True, index=True)
-    status = Column(String, nullable=False, default="queued")
+    user_id = Column(String(64), nullable=True, index=True)
+    status = Column(String, nullable=False, default="queued", index=True)
     stage = Column(String, nullable=False, default="queued")
     run_id = Column(Integer, ForeignKey("runs.id", ondelete="SET NULL"), nullable=True)
     error = Column(String, nullable=True)
