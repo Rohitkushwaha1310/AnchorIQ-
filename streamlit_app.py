@@ -724,7 +724,7 @@ if "result" in st.session_state:
             with col_details:
                 st.markdown("#### Architecture Details")
                 st.markdown(f"""
-                - **Champion Model:** `{best_model_name}`
+                - **Champion(best) Model:** `{best_model_name}`
                 - **Training Instances:** `{ml.get('train_samples', 0):,}`
                 - **Evaluation Holdout:** `{ml.get('test_samples', 0):,}`
                 - **Active Engineered Features:** `{ml.get('n_features', 0)}`
