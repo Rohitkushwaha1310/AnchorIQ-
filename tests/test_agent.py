@@ -25,7 +25,6 @@ def analysis_run():
         ],
         insights=[{"text": "Month-to-month customer contracts are associated with higher churn.", "source": "rules"}],
     )
-    agent._ANSWER_CACHE.clear()
     return run_id
 
 
