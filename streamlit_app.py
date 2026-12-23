@@ -408,7 +408,7 @@ if uploaded and analyze_btn:
             "/analyze/async",
             files={"file": (uploaded.name, uploaded.getvalue(), "application/octet-stream")},
             data=data_payload,
-            timeout=60,
+            timeout=(15, 300),
         )
 
         if api_res.status_code == 202:
