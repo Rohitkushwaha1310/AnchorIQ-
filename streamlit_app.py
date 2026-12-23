@@ -69,11 +69,11 @@ from ui.style import (
 
 
 def _safe_streamlit_call(func, *args, **kwargs):
-    """Drop use_container_width for older Streamlit versions that do not support it."""
+    """Drop width="stretch" for older Streamlit versions that do not support it."""
     try:
         return func(*args, **kwargs)
     except TypeError:
-        safe_kwargs = {k: v for k, v in kwargs.items() if k != "use_container_width"}
+        safe_kwargs = {k: v for k, v in kwargs.items() if k != "width="stretch""}
         return func(*args, **safe_kwargs)
 
 
@@ -183,7 +183,7 @@ if "auth_token" not in st.session_state or not st.session_state["auth_token"]:
             with st.form("signin_form"):
                 in_email = st.text_input("Email", placeholder="you@company.com")
                 in_pwd = st.text_input("Password", type="password")
-                btn_signin = st.form_submit_button("Sign In", type="primary", use_container_width=True)
+                btn_signin = st.form_submit_button("Sign In", type="primary", width="stretch")
 
                 if btn_signin:
                     if not SUPABASE_URL or not SUPABASE_ANON_KEY:
@@ -214,7 +214,7 @@ if "auth_token" not in st.session_state or not st.session_state["auth_token"]:
             with st.form("signup_form"):
                 up_email = st.text_input("Email", placeholder="you@company.com", key="reg_email")
                 up_pwd = st.text_input("Password (min 6 characters)", type="password", key="reg_pwd")
-                btn_signup = st.form_submit_button("Create Account", type="primary", use_container_width=True)
+                btn_signup = st.form_submit_button("Create Account", type="primary", width="stretch")
 
                 if btn_signup:
                     if not SUPABASE_URL or not SUPABASE_ANON_KEY:
@@ -266,7 +266,7 @@ with st.sidebar:
     st.markdown(f"<div style='font-size:12px; color:{SIDEBAR_MUTED}; margin-bottom:4px;'>ACCOUNT</div>", unsafe_allow_html=True)
     st.markdown(f"<div style='font-size:13px; color:{SIDEBAR_TEXT}; word-break:break-all;'>{user_email_display}</div>", unsafe_allow_html=True)
 
-    if st.button("Sign out", use_container_width=True):
+    if st.button("Sign out", width="stretch"):
         st.session_state.clear()
         st.rerun()
 
@@ -319,7 +319,7 @@ with col_upload:
             st.success(f"{uploaded.name} loaded — {df_preview.shape[0]:,} rows × {df_preview.shape[1]} features")
 
             with st.expander("Dataset Quick Inspection", expanded=True):
-                safe_dataframe(df_preview.head(5), use_container_width=True)
+                safe_dataframe(df_preview.head(5), width="stretch")
 
         except Exception as e:
             st.error(f"Error reading file: {e}")
@@ -367,7 +367,7 @@ with col_btn2:
     analyze_btn = safe_button(
         "Run Autonomous Analysis",
         type="primary",
-        use_container_width=True,
+        width="stretch",
         disabled=btn_disabled,
     )
     if btn_disabled:
@@ -653,7 +653,7 @@ if "result" in st.session_state:
                 with container:
                     st.markdown(f"**{i+1}. {lbl}**")
                     st.markdown("<div class='chart-container'>", unsafe_allow_html=True)
-                    safe_image(chart_src, use_container_width=True)
+                    safe_image(chart_src, width="stretch")
                     st.markdown("</div>", unsafe_allow_html=True)
         else:
             st.info("No charts generated.")
@@ -709,7 +709,7 @@ if "result" in st.session_state:
                             f"CV Score ({metric_name})": score_str,
                             "Status": "Champion" if is_winner else "",
                         })
-                    safe_dataframe(pd.DataFrame(cmp_rows), use_container_width=True, hide_index=True)
+                    safe_dataframe(pd.DataFrame(cmp_rows), width="stretch", hide_index=True)
                 else:
                     cmp_data = [
                         {"Model": "Logistic Regression" if not is_reg else "Ridge", "Score": ml.get("lr_score", "—"), "Status": "Champion" if best_model_name in ["Logistic Regression", "Ridge"] else ""},
@@ -719,7 +719,7 @@ if "result" in st.session_state:
                         {"Model": "HistGradientBoosting", "Score": ml.get("hgb_score", "—"), "Status": "Champion" if best_model_name == "HistGradientBoosting" else ""},
                         {"Model": "Ensemble", "Score": ml.get("ensemble_score", "—"), "Status": "Champion" if best_model_name == "Ensemble" else ""},
                     ]
-                    safe_dataframe(pd.DataFrame(cmp_data), use_container_width=True, hide_index=True)
+                    safe_dataframe(pd.DataFrame(cmp_data), width="stretch", hide_index=True)
 
             with col_details:
                 st.markdown("#### Architecture Details")
@@ -750,7 +750,7 @@ if "result" in st.session_state:
                 st.markdown("#### Influential Feature Drivers")
                 fi_df = pd.DataFrame({"Feature": list(fi.keys()), "Relative Importance": list(fi.values())})
                 fi_df = fi_df.sort_values("Relative Importance", ascending=True).tail(12)
-                safe_bar_chart(fi_df.set_index("Feature"), use_container_width=True)
+                safe_bar_chart(fi_df.set_index("Feature"), width="stretch")
 
         elif ml and "error" in ml:
             st.warning(f"Machine Learning could not complete: {ml['error']}")
@@ -796,13 +796,13 @@ if "result" in st.session_state:
         if missing_cols:
             st.divider()
             st.markdown("#### Missing Values Resolved by Column")
-            safe_dataframe(pd.DataFrame(list(missing_cols.items()), columns=["Column", "Imputed Count"]), use_container_width=True)
+            safe_dataframe(pd.DataFrame(list(missing_cols.items()), columns=["Column", "Imputed Count"]), width="stretch")
 
     with tab5:
         st.markdown("### Statistical Feature Profile")
         stats = insp.get("stats", {})
         if stats:
-            safe_dataframe(pd.DataFrame(stats).T, use_container_width=True)
+            safe_dataframe(pd.DataFrame(stats).T, width="stretch")
 
         st.divider()
         c_num, c_cat = st.columns(2, gap="large")
@@ -829,7 +829,7 @@ if "result" in st.session_state:
         run_id_val = res.get("run_id") or res.get("session_id")
         pdf_state_key = f"pdf_bytes_{run_id_val}"
 
-        if safe_button("Render Executive PDF", type="primary", use_container_width=True):
+        if safe_button("Render Executive PDF", type="primary", width="stretch"):
             with st.spinner("Building executive PDF in memory..."):
                 try:
                     pdf_resp = api_request("GET", f"/runs/{run_id_val}/report", timeout=45)
@@ -848,7 +848,7 @@ if "result" in st.session_state:
                 data=cached_pdf,
                 file_name=f"AnchorIQ_{analysis_type}_Executive_Report_{run_id_val}.pdf",
                 mime="application/pdf",
-                use_container_width=True,
+                width="stretch",
             )
 
         st.divider()
@@ -908,7 +908,7 @@ if "result" in st.session_state:
                 key="tab7_metric_col",
             )
 
-        if safe_button("Run Statistical Test", type="primary", use_container_width=True, key="tab7_run_btn"):
+        if safe_button("Run Statistical Test", type="primary", width="stretch", key="tab7_run_btn"):
             with st.spinner("Executing statistical hypothesis tests..."):
                 ab_result = None
                 try:
@@ -1012,7 +1012,7 @@ if "result" in st.session_state:
                                 key=f"form_input_{col_name}",
                             )
 
-                submitted_pred = st.form_submit_button("Calculate Prediction", type="primary", use_container_width=True)
+                submitted_pred = st.form_submit_button("Calculate Prediction", type="primary", width="stretch")
 
             if submitted_pred:
                 with st.spinner("Evaluating model inference and explanatory drivers..."):
@@ -1082,7 +1082,7 @@ if "result" in st.session_state:
             suggestion_cols = st.columns(3)
             selected_question = None
             for index, suggestion in enumerate(suggestions):
-                if suggestion_cols[index].button(suggestion, key=f"chat_suggestion_{run_id_val}_{index}", use_container_width=True):
+                if suggestion_cols[index].button(suggestion, key=f"chat_suggestion_{run_id_val}_{index}", width="stretch"):
                     selected_question = suggestion
 
             customer_inputs_text = st.text_area(
