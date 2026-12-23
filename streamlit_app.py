@@ -73,7 +73,7 @@ def _safe_streamlit_call(func, *args, **kwargs):
     try:
         return func(*args, **kwargs)
     except TypeError:
-        safe_kwargs = {k: v for k, v in kwargs.items() if k != "width="stretch""}
+        safe_kwargs = {k: v for k, v in kwargs.items() if k != "width"}
         return func(*args, **safe_kwargs)
 
 
