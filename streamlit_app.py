@@ -69,11 +69,11 @@ from ui.style import (
 
 
 def _safe_streamlit_call(func, *args, **kwargs):
-    """Drop width="stretch" for older Streamlit versions that do not support it."""
+    """Drop use_container_width for older Streamlit versions that do not support it."""
     try:
         return func(*args, **kwargs)
     except TypeError:
-        safe_kwargs = {k: v for k, v in kwargs.items() if k != "width"}
+        safe_kwargs = {k: v for k, v in kwargs.items() if k != "use_container_width"}
         return func(*args, **safe_kwargs)
 
 
@@ -106,9 +106,9 @@ _STAGE_PROGRESS = {
     "queued": (15, "Queued for analysis on server..."),
     "reading": (20, "Validating and reading dataset..."),
     "cleaning": (30, "Cleaning dataset and resolving missing values..."),
-    "modeling": (50, "Training & cross-validating all 5 models + Ensemble..."),
-    "explaining": (70, "Computing feature importance explanations..."),
-    "charts": (82, "Generating & uploading EDA and feature driver charts..."),
+    "modeling": (50, "Training & cross-validating all 8 models + Ensemble..."),
+    "explaining": (70, "Computing SHAP model explanations..."),
+    "charts": (82, "Generating & uploading EDA and SHAP charts..."),
     "insights": (90, "Synthesizing executive business insights..."),
     "saving": (96, "Uploading model artifacts & saving run..."),
     "done": (100, "Analysis finalized successfully."),
@@ -183,7 +183,7 @@ if "auth_token" not in st.session_state or not st.session_state["auth_token"]:
             with st.form("signin_form"):
                 in_email = st.text_input("Email", placeholder="you@company.com")
                 in_pwd = st.text_input("Password", type="password")
-                btn_signin = st.form_submit_button("Sign In", type="primary", width="stretch")
+                btn_signin = st.form_submit_button("Sign In", type="primary", use_container_width=True)
 
                 if btn_signin:
                     if not SUPABASE_URL or not SUPABASE_ANON_KEY:
@@ -214,7 +214,7 @@ if "auth_token" not in st.session_state or not st.session_state["auth_token"]:
             with st.form("signup_form"):
                 up_email = st.text_input("Email", placeholder="you@company.com", key="reg_email")
                 up_pwd = st.text_input("Password (min 6 characters)", type="password", key="reg_pwd")
-                btn_signup = st.form_submit_button("Create Account", type="primary", width="stretch")
+                btn_signup = st.form_submit_button("Create Account", type="primary", use_container_width=True)
 
                 if btn_signup:
                     if not SUPABASE_URL or not SUPABASE_ANON_KEY:
@@ -266,7 +266,7 @@ with st.sidebar:
     st.markdown(f"<div style='font-size:12px; color:{SIDEBAR_MUTED}; margin-bottom:4px;'>ACCOUNT</div>", unsafe_allow_html=True)
     st.markdown(f"<div style='font-size:13px; color:{SIDEBAR_TEXT}; word-break:break-all;'>{user_email_display}</div>", unsafe_allow_html=True)
 
-    if st.button("Sign out", width="stretch"):
+    if st.button("Sign out", use_container_width=True):
         st.session_state.clear()
         st.rerun()
 
@@ -296,11 +296,43 @@ col_upload, col_controls = st.columns([1.2, 1], gap="large")
 
 with col_upload:
     st.markdown("### Import Dataset")
-    uploaded = st.file_uploader(
-        "Drop dataset (CSV, Excel, or JSON)",
-        type=["csv", "xlsx", "xls", "json"],
-        label_visibility="collapsed",
-    )
+    source = st.radio("Data source", ["Upload file", "Database"], horizontal=True)
+    if source == "Upload file":
+        uploaded = st.file_uploader(
+            "Drop dataset (CSV, Excel, or JSON)",
+            type=["csv", "xlsx", "xls", "json"],
+            label_visibility="collapsed",
+        )
+    else:
+        db_url = st.text_input(
+            "PostgreSQL connection string (Supabase, Neon, ...)",
+            type="password",
+            help="Use a read-only database user. It is not saved with your analysis.",
+        )
+        if safe_button("Connect", disabled=not db_url):
+            st.session_state.pop("db_file", None)
+            res = api_request("POST", "/db/tables", json={"url": db_url}, timeout=45)
+            if res.status_code == 200:
+                st.session_state["db_tables"] = res.json()["tables"]
+            else:
+                st.session_state.pop("db_tables", None)
+                st.error(res.json().get("detail", "Connection failed."))
+        if st.session_state.get("db_tables"):
+            table = st.selectbox("Table", st.session_state["db_tables"])
+            if safe_button("Load table"):
+                res = api_request("POST", "/db/fetch", json={"url": db_url, "table": table}, timeout=90)
+                if res.status_code == 200:
+                    db_file = io.BytesIO(res.content)
+                    db_file.name = f"{table}.csv"
+                    st.session_state["db_file"] = db_file
+                    st.session_state["db_truncated"] = res.headers.get("X-Truncated") == "1"
+                else:
+                    st.error(res.json().get("detail", "Could not load the table."))
+        uploaded = st.session_state.get("db_file")
+        if uploaded:
+            uploaded.seek(0)
+            if st.session_state.get("db_truncated"):
+                st.warning("Large table: only the first 10,000 rows were loaded.")
 
     df_preview = None
     target_column_choice = None
@@ -319,7 +351,7 @@ with col_upload:
             st.success(f"{uploaded.name} loaded — {df_preview.shape[0]:,} rows × {df_preview.shape[1]} features")
 
             with st.expander("Dataset Quick Inspection", expanded=True):
-                safe_dataframe(df_preview.head(5), width="stretch")
+                safe_dataframe(df_preview.head(5), use_container_width=True)
 
         except Exception as e:
             st.error(f"Error reading file: {e}")
@@ -367,7 +399,7 @@ with col_btn2:
     analyze_btn = safe_button(
         "Run Autonomous Analysis",
         type="primary",
-        width="stretch",
+        use_container_width=True,
         disabled=btn_disabled,
     )
     if btn_disabled:
@@ -408,7 +440,7 @@ if uploaded and analyze_btn:
             "/analyze/async",
             files={"file": (uploaded.name, uploaded.getvalue(), "application/octet-stream")},
             data=data_payload,
-            timeout=(15, 300),
+            timeout=60,
         )
 
         if api_res.status_code == 202:
@@ -653,7 +685,7 @@ if "result" in st.session_state:
                 with container:
                     st.markdown(f"**{i+1}. {lbl}**")
                     st.markdown("<div class='chart-container'>", unsafe_allow_html=True)
-                    safe_image(chart_src, width="stretch")
+                    safe_image(chart_src, use_container_width=True)
                     st.markdown("</div>", unsafe_allow_html=True)
         else:
             st.info("No charts generated.")
@@ -709,22 +741,22 @@ if "result" in st.session_state:
                             f"CV Score ({metric_name})": score_str,
                             "Status": "Champion" if is_winner else "",
                         })
-                    safe_dataframe(pd.DataFrame(cmp_rows), width="stretch", hide_index=True)
+                    safe_dataframe(pd.DataFrame(cmp_rows), use_container_width=True, hide_index=True)
                 else:
                     cmp_data = [
                         {"Model": "Logistic Regression" if not is_reg else "Ridge", "Score": ml.get("lr_score", "—"), "Status": "Champion" if best_model_name in ["Logistic Regression", "Ridge"] else ""},
                         {"Model": "Decision Tree", "Score": ml.get("dt_score", "—"), "Status": "Champion" if best_model_name == "Decision Tree" else ""},
                         {"Model": "Random Forest", "Score": ml.get("rf_score", "—"), "Status": "Champion" if best_model_name == "Random Forest" else ""},
                         {"Model": "Extra Trees", "Score": ml.get("et_score", "—"), "Status": "Champion" if best_model_name == "Extra Trees" else ""},
-                        {"Model": "HistGradientBoosting", "Score": ml.get("hgb_score", "—"), "Status": "Champion" if best_model_name == "HistGradientBoosting" else ""},
+                        {"Model": "XGBoost", "Score": ml.get("xgb_score", "—"), "Status": "Champion" if best_model_name == "XGBoost" else ""},
                         {"Model": "Ensemble", "Score": ml.get("ensemble_score", "—"), "Status": "Champion" if best_model_name == "Ensemble" else ""},
                     ]
-                    safe_dataframe(pd.DataFrame(cmp_data), width="stretch", hide_index=True)
+                    safe_dataframe(pd.DataFrame(cmp_data), use_container_width=True, hide_index=True)
 
             with col_details:
                 st.markdown("#### Architecture Details")
                 st.markdown(f"""
-                - **Champion(best) Model:** `{best_model_name}`
+                - **Champion Model:** `{best_model_name}`
                 - **Training Instances:** `{ml.get('train_samples', 0):,}`
                 - **Evaluation Holdout:** `{ml.get('test_samples', 0):,}`
                 - **Active Engineered Features:** `{ml.get('n_features', 0)}`
@@ -750,7 +782,7 @@ if "result" in st.session_state:
                 st.markdown("#### Influential Feature Drivers")
                 fi_df = pd.DataFrame({"Feature": list(fi.keys()), "Relative Importance": list(fi.values())})
                 fi_df = fi_df.sort_values("Relative Importance", ascending=True).tail(12)
-                safe_bar_chart(fi_df.set_index("Feature"), width="stretch")
+                safe_bar_chart(fi_df.set_index("Feature"), use_container_width=True)
 
         elif ml and "error" in ml:
             st.warning(f"Machine Learning could not complete: {ml['error']}")
@@ -796,13 +828,13 @@ if "result" in st.session_state:
         if missing_cols:
             st.divider()
             st.markdown("#### Missing Values Resolved by Column")
-            safe_dataframe(pd.DataFrame(list(missing_cols.items()), columns=["Column", "Imputed Count"]), width="stretch")
+            safe_dataframe(pd.DataFrame(list(missing_cols.items()), columns=["Column", "Imputed Count"]), use_container_width=True)
 
     with tab5:
         st.markdown("### Statistical Feature Profile")
         stats = insp.get("stats", {})
         if stats:
-            safe_dataframe(pd.DataFrame(stats).T, width="stretch")
+            safe_dataframe(pd.DataFrame(stats).T, use_container_width=True)
 
         st.divider()
         c_num, c_cat = st.columns(2, gap="large")
@@ -829,7 +861,7 @@ if "result" in st.session_state:
         run_id_val = res.get("run_id") or res.get("session_id")
         pdf_state_key = f"pdf_bytes_{run_id_val}"
 
-        if safe_button("Render Executive PDF", type="primary", width="stretch"):
+        if safe_button("Render Executive PDF", type="primary", use_container_width=True):
             with st.spinner("Building executive PDF in memory..."):
                 try:
                     pdf_resp = api_request("GET", f"/runs/{run_id_val}/report", timeout=45)
@@ -848,7 +880,7 @@ if "result" in st.session_state:
                 data=cached_pdf,
                 file_name=f"AnchorIQ_{analysis_type}_Executive_Report_{run_id_val}.pdf",
                 mime="application/pdf",
-                width="stretch",
+                use_container_width=True,
             )
 
         st.divider()
@@ -908,7 +940,7 @@ if "result" in st.session_state:
                 key="tab7_metric_col",
             )
 
-        if safe_button("Run Statistical Test", type="primary", width="stretch", key="tab7_run_btn"):
+        if safe_button("Run Statistical Test", type="primary", use_container_width=True, key="tab7_run_btn"):
             with st.spinner("Executing statistical hypothesis tests..."):
                 ab_result = None
                 try:
@@ -1012,7 +1044,7 @@ if "result" in st.session_state:
                                 key=f"form_input_{col_name}",
                             )
 
-                submitted_pred = st.form_submit_button("Calculate Prediction", type="primary", width="stretch")
+                submitted_pred = st.form_submit_button("Calculate Prediction", type="primary", use_container_width=True)
 
             if submitted_pred:
                 with st.spinner("Evaluating model inference and explanatory drivers..."):
@@ -1062,7 +1094,7 @@ if "result" in st.session_state:
                             st.info("No specific explanatory drivers returned.")
 
                         if pred_res.get("shap_status"):
-                            st.caption(f"Attribution Engine: {pred_res.get('shap_status')}")
+                            st.caption(f"Explanation Engine: {pred_res.get('shap_status')}")
 
     with tab9:
         st.markdown("### Assistant Chat")
@@ -1082,7 +1114,7 @@ if "result" in st.session_state:
             suggestion_cols = st.columns(3)
             selected_question = None
             for index, suggestion in enumerate(suggestions):
-                if suggestion_cols[index].button(suggestion, key=f"chat_suggestion_{run_id_val}_{index}", width="stretch"):
+                if suggestion_cols[index].button(suggestion, key=f"chat_suggestion_{run_id_val}_{index}", use_container_width=True):
                     selected_question = suggestion
 
             customer_inputs_text = st.text_area(
